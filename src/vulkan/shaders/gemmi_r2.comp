@@ -1,8 +1,9 @@
 #version 460
 // RDNA2-tuned int8 dot-product prefill GEMM: XM (16, 32 or 64) positions x 64 weight rows per workgroup,
 // 4 * XM threads (64, 128 or 256), each computing a 4 x 4 output tile (16 accumulators, streaming K 1 word at a time).
-// Keeps VGPRs ~64-80 and LDS <= 15 KB (even with SHARED_TABLES enabled) for 4-7 WGs/CU on RDNA2,
-// uses PXC = 17 + strided-16 row mapping (n = tx + 16*j) for zero LDS bank conflicts and coalesced output stores,
+// Keeps LDS <= 19 KB (IQ2_S SHARED_TABLES is the largest) within the 64 KB workgroup limit and VGPRs <= 112
+// with no spills on RDNA2; uses a 9-uvec2 (18-word) LDS row stride + strided-16 row mapping (n = tx + 16*j) for
+// zero bank conflicts, paired 64-bit LDS loads in the dot loop, and coalesced output stores,
 // and dispatches XM = 16 / 32 / 64 to match small MoE expert tiles without idle warps.
 // Bit-exact with gemmi_dp / gemmi_mm (same int32 dot products and scale_add order).
 #extension GL_EXT_integer_dot_product : require
@@ -21,10 +22,10 @@ layout(constant_id = 7) const uint MIN_CNT = 0;   // tile-list lower bound (excl
 layout(constant_id = 8) const uint MAX_CNT = 128; // tile-list upper bound (inclusive)
 
 const uint KS = T == 42 || T == 34 || T == 143 || T == 35 || T == 2 || T == 3 || T == 6 || T == 7 || T == 8 || T == 12 || T == 13 || T == 16 || T == 19 || T == 18 || T == 21 || T == 23 ? 32 : 16;
-const uint PXC = 17; // 16 words (64 int8) + 1 pad word for bank-conflict-free LDS access
+const uint PXC = 9u; // 8 used uvec2 per row (16 words) + 1 pad for bank-conflict-free 64-bit LDS access
 
-shared uint xq[XM * PXC];
-shared uint wq[64 * PXC];
+shared uvec2 xq[XM * PXC];
+shared uvec2 wq[64 * PXC];
 shared float xd[XM * 2];
 shared float xsum[MIN ? (XM * 4) : 1];
 shared float wsc[64 * 4];
@@ -55,16 +56,18 @@ void ldw_one(U8 wt, uint wr, uint wi, bool wok, uint n0, uint kb, out uvec4 wv, 
 }
 
 void stw_one(uint wr, uint wi, uvec4 wv, float d, float m) {
-    uint o = wr * PXC + wi * 4u;
-    wq[o] = wv.x; wq[o + 1u] = wv.y; wq[o + 2u] = wv.z; wq[o + 3u] = wv.w;
+    uint o = wr * PXC + wi * 2u;
+    wq[o] = wv.xy;
+    wq[o + 1u] = wv.zw;
     wsc[wr * 4u + wi] = d;
     if (MIN) wmn[wr * 4u + wi] = m;
 }
 
 void ldx_store(uint xr, uint xs, bool xok, uint xo, uint cols, uint kb) {
     uvec4 v = xok ? UV4(uint64_t(p.x)).v[(xo + kb * 16u) / 4u + xs] : uvec4(0);
-    uint o = xr * PXC + xs * 4u;
-    xq[o] = v.x; xq[o + 1u] = v.y; xq[o + 2u] = v.z; xq[o + 3u] = v.w;
+    uint o = xr * PXC + xs * 2u;
+    xq[o] = v.xy;
+    xq[o + 1u] = v.zw;
     if (xs == 0u) {
         vec2 d = xok ? uintBitsToFloat(UV2(uint64_t(p.x)).v[(xo + cols / 4u) / 2u + kb]) : vec2(0.0);
         xd[xr * 2u] = d.x; xd[xr * 2u + 1u] = d.y;
@@ -159,14 +162,19 @@ void main() {
                     int c[4][4];
                     [[unroll]] for (uint i = 0u; i < 4u; i++)
                         [[unroll]] for (uint j = 0u; j < 4u; j++) c[i][j] = I2F_BIAS;
-                    [[unroll]] for (uint u = 0u; u < KS / 4u; u++) {
-                        int xw[4], ww[4];
-                        uint kcol = h * (KS / 4u) + u;
-                        [[unroll]] for (uint i = 0u; i < 4u; i++) xw[i] = int(xq[(ty * 4u + i) * PXC + kcol]);
-                        [[unroll]] for (uint j = 0u; j < 4u; j++) ww[j] = int(wq[(tx + 16u * j) * PXC + kcol]);
-                        [[unroll]] for (uint i = 0u; i < 4u; i++)
-                            [[unroll]] for (uint j = 0u; j < 4u; j++)
-                                c[i][j] += dotPacked4x8EXT(xw[i], ww[j]);
+                    [[unroll]] for (uint up = 0u; up < KS / 8u; up++) {
+                        uint kpair = h * (KS / 8u) + up;
+                        uvec2 xp[4], wp[4];
+                        [[unroll]] for (uint i = 0u; i < 4u; i++) xp[i] = xq[(ty * 4u + i) * PXC + kpair];
+                        [[unroll]] for (uint j = 0u; j < 4u; j++) wp[j] = wq[(tx + 16u * j) * PXC + kpair];
+                        [[unroll]] for (uint sub = 0u; sub < 2u; sub++) {
+                            int xw[4], ww[4];
+                            [[unroll]] for (uint i = 0u; i < 4u; i++) xw[i] = int(sub == 0u ? xp[i].x : xp[i].y);
+                            [[unroll]] for (uint j = 0u; j < 4u; j++) ww[j] = int(sub == 0u ? wp[j].x : wp[j].y);
+                            [[unroll]] for (uint i = 0u; i < 4u; i++)
+                                [[unroll]] for (uint j = 0u; j < 4u; j++)
+                                    c[i][j] += dotPacked4x8EXT(xw[i], ww[j]);
+                        }
                     }
                     [[unroll]] for (uint i = 0u; i < 4u; i++)
                         [[unroll]] for (uint j = 0u; j < 4u; j++)

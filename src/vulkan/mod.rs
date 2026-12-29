@@ -4831,12 +4831,13 @@ mod tests {
             vk.dtoh(b, 0, dst).unwrap();
             out
         };
-        // 1. Check LDS fits <= 16 KB for gemmi_r2 and <= 20 KB for gemm_f_r2 across key types & XM values.
+        // 1. Check LDS stays <= 20 KB for gemmi_r2 across key types & XM values (IQ2_S SHARED_TABLES is the largest).
         for ty in [GgmlType::IQ3XXS, GgmlType::IQ2S, GgmlType::IQ2XS, GgmlType::IQ4NL, GgmlType::Q5K, GgmlType::Q6K, GgmlType::Q2_0] {
             let sbb = (ty.block_bytes() * 256 / ty.block_elems()) as u32;
+            let id = (0..256).find(|&i| GgmlType::from_u32(i).is_ok_and(|t| t == ty)).unwrap();
             for xm in [16u32, 32, 64] {
-                let sm = spv_smem::shared_bytes("gemmi_r2", &[0, ty as u32, sbb, 0, 0, xm, 4 * xm, 0, 128], 0).unwrap();
-                assert!(sm <= 16384, "gemmi_r2 {ty:?} XM={xm} needs {sm} B > 16 KB");
+                let sm = spv_smem::shared_bytes("gemmi_r2", &[0, id, sbb, 0, 0, xm, 4 * xm, 0, 128], 0).unwrap();
+                assert!(sm <= 20480, "gemmi_r2 {ty:?} XM={xm} needs {sm} B > 20 KB");
             }
         }
         // 2. Compare gemmi_r2 directly against gemmi_dp (bit-exact!) across odd/even/partial row counts and dense (nd=1, 13, 27, 73) + MoE tile lists (cnt=5, 16, 23, 32, 51, 95).
