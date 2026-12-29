@@ -1649,6 +1649,18 @@ impl Vk {
                     let ty = spec.get(1).and_then(|&i| GgmlType::from_u32(i).ok()).map_or(String::new(), |t| format!(":{}", t.name()));
                     format!("gemmi_mm{ty} nd{} rows{} k{}", rd(40), rd(48), rd(52) * 64)
                 }
+                "gemmi_r2" => {
+                    let ty = spec.get(1).and_then(|&i| GgmlType::from_u32(i).ok()).map_or(String::new(), |t| format!(":{}", t.name()));
+                    let xm = spec.get(5).copied().unwrap_or(0);
+                    let tiles = u64::from_le_bytes(pc[0..8].try_into().unwrap()) != 0;
+                    format!("{name}{ty} xm{xm} {} nd{} rows{} nk{}", if tiles { "tiles" } else { "dense" }, rd(40), rd(48), rd(52))
+                }
+                "gemm_f_r2" => {
+                    let ty = spec.get(1).and_then(|&i| GgmlType::from_u32(i).ok()).map_or(String::new(), |t| format!(":{}", t.name()));
+                    let xm = spec.get(5).copied().unwrap_or(0);
+                    let tiles = u64::from_le_bytes(pc[0..8].try_into().unwrap()) != 0;
+                    format!("{name}{ty} xm{xm} {} nd{} rows{} nk{}", if tiles { "tiles" } else { "dense" }, rd(40), rd(52), rd(56))
+                }
                 _ => label.to_string(),
             };
             // The dispatch size (workgroups of 256 invocations at most) shows how much of the GPU a call can fill.
@@ -3010,7 +3022,7 @@ impl Backend for Vk {
             let f = |base: u64, w: usize| base + (4 * t0 * w) as u64;
             if tile_ok && n >= 8 {
                 let g = (nh / nkv) as u32;
-                self.run("ink_attn_prefill_tile", &[0, g], [n.div_ceil(32), nkv, 1], &[
+                self.run("ink_attn_prefill_tile", &[0, g], [n.div_ceil(16), nkv, 1], &[
                     &f(q, nh * hd), &f(r, nh * nr), &f(sink, nh), &f(gate, nh * hd), &kc, &vc, &kc_new, &vc_new, &bias, &f(out, nh * hd), &0u64,
                     &((pos + t0) as u32), &(n as u32), &(nh as u32), &(nkv as u32), &(nr as u32), &(ext as u32), &(ring.max(1) as u32), &(win as u32),
                 ])?;

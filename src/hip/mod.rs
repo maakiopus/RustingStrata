@@ -623,12 +623,13 @@ impl Gpu {
         let wm = hip_wmma && wmma_arch(&arch);
         let (mla_wmma, idx_wmma) = (wm && std::env::var_os("STRATA_MLA_SIMT").is_none(), wm && std::env::var("STRATA_IDX_WMMA").is_ok_and(|v| v == "1"));
         let gather_wmma = wm && arch.starts_with("gfx12") && std::env::var("STRATA_QSA_GATHER_WMMA").is_ok_and(|v| v == "1");
-        let dp4a = dp4a_arch(&arch) && std::env::var("STRATA_HIP_RDNA2").as_deref() == Ok("1")
+        let rdna2 = arch.starts_with("gfx103");
+        let dp4a = dp4a_arch(&arch) && rdna2
+            && std::env::var("STRATA_HIP_RDNA2").map(|v| v != "0").unwrap_or(true)
             && std::env::var_os("STRATA_NO_DP4A").is_none();
         let q8 = alloc_raw(&hip, None, 1)?;
         let q6r = alloc_raw(&hip, None, 1)?;
         let q8_gate = alloc_raw(&hip, None, 1)?;
-        let rdna2 = arch.starts_with("gfx103");
         let blas = (std::env::var("STRATA_HIPBLAS").map(|v| v != "0").unwrap_or(rdna2))
             .then(|| ffi::Blas::open().ok()).flatten()
             .filter(|b| b.set_stream(stream).is_ok());

@@ -1,15 +1,31 @@
 #version 460
 // x rows to q8 rows for gemmi, as quant_q8 in kernels.cu: workgroup r quantizes x row r into out row r of
 // cols int8, then cols / 32 f32 scales, then cols / 16 f32 sums d * sum(q).
-layout(local_size_x = 256) in;
+layout(local_size_x = 128) in;
 #include "common.glsl"
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer F32x4 { vec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer U32x4 { uvec4 v[]; };
 layout(push_constant) uniform P { F32 x; U32 o; uint xs; uint cols; } p;
 
 void main() {
     uint xo = gl_WorkGroupID.x * p.xs, oo = gl_WorkGroupID.x * (p.cols + p.cols / 8 + p.cols / 4) / 4, tid = gl_LocalInvocationID.x;
-    for (uint i = tid * 16; i < p.cols; i += 256 * 16) {
+    bool xv = (uint64_t(p.x) & 15ul) == 0ul && (xo & 3u) == 0u;
+    bool o_vec = (uint64_t(p.o) & 15ul) == 0ul && (oo & 3u) == 0u;
+    F32x4 x4 = F32x4(uint64_t(p.x));
+    U32x4 o4 = U32x4(uint64_t(p.o));
+    for (uint i = tid * 16; i < p.cols; i += 128 * 16) {
         float v[16], mx = 0.0;
-        for (uint j = 0; j < 16; j++) { v[j] = p.x.v[xo + i + j]; mx = max(mx, abs(v[j])); }
+        if (xv) {
+            uint w = (xo + i) / 4u;
+            vec4 a = x4.v[w], b = x4.v[w + 1u], c = x4.v[w + 2u], e = x4.v[w + 3u];
+            v[0] = a.x; v[1] = a.y; v[2] = a.z; v[3] = a.w;
+            v[4] = b.x; v[5] = b.y; v[6] = b.z; v[7] = b.w;
+            v[8] = c.x; v[9] = c.y; v[10] = c.z; v[11] = c.w;
+            v[12] = e.x; v[13] = e.y; v[14] = e.z; v[15] = e.w;
+            for (uint j = 0; j < 16; j++) mx = max(mx, abs(v[j]));
+        } else {
+            for (uint j = 0; j < 16; j++) { v[j] = p.x.v[xo + i + j]; mx = max(mx, abs(v[j])); }
+        }
         float d, id;
         if (LLAMA_Q8) {  // q8k_scale<16>: over the 16 lanes of a 256-block
             float sv = 0.0; uint si = 1u << 30;
@@ -26,7 +42,13 @@ void main() {
         }
         int q[16], sum = 0;
         for (uint j = 0; j < 16; j++) { q[j] = int(roundEven(v[j] * id)); sum += q[j]; }
-        for (uint j = 0; j < 4; j++) p.o.v[oo + i / 4 + j] = pack4(q[4 * j], q[4 * j + 1], q[4 * j + 2], q[4 * j + 3]);
+        if (o_vec) {
+            uint w = (oo + i / 4u) / 4u;
+            o4.v[w] = uvec4(pack4(q[0], q[1], q[2], q[3]), pack4(q[4], q[5], q[6], q[7]),
+                            pack4(q[8], q[9], q[10], q[11]), pack4(q[12], q[13], q[14], q[15]));
+        } else {
+            for (uint j = 0; j < 4; j++) p.o.v[oo + i / 4 + j] = pack4(q[4 * j], q[4 * j + 1], q[4 * j + 2], q[4 * j + 3]);
+        }
         if ((tid & 1) == 0) p.o.v[oo + p.cols / 4 + i / 32] = floatBitsToUint(d);
         p.o.v[oo + p.cols / 4 + p.cols / 32 + i / 16] = floatBitsToUint(d * float(sum));
     }
