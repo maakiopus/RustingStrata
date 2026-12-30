@@ -332,7 +332,8 @@ struct Inner {
     delta_nc: u32,
     /// gemm_raw runs `gemmi_mm` / `gemm_f_mm` (small per-invocation tile, any subgroup size) instead of gemmi_dp / gemm_f_dp; STRATA_VK_MM overrides.
     mm: bool,
-    /// Down experts and their combine in one dispatch (moe_down_combine): not on Intel, where moe_gemv_q + moe_combine is faster.
+    /// Down experts and their combine in one dispatch (moe_down_combine): off by default on Intel and RDNA2, where
+    /// moe_gemv_q + moe_combine is faster; STRATA_VK_FUSE_DOWN=1 forces it on (0 off).
     fuse_down: bool,
     /// Subgroup size of gemmi_mm / gemm_f_mm (they use no subgroup operation).
     mm_sg: u32,
@@ -6122,7 +6123,4 @@ mod label_tests {
     fn flush_span_of_no_dispatch_is_zero() {
         assert_eq!(flush_span(&[], 0), 0);
         assert_eq!(flush_span(&[5, 9], 0), 0);
-        assert_eq!(flush_span(&[3, 4, 7, 12], 2), 9);
-        assert_eq!(flush_span(&[3, 4], 2), 0);
-    }
-}
+        assert_eq!(flush_span(&[3, 4
