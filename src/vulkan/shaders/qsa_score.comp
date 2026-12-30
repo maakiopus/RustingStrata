@@ -8,6 +8,7 @@ layout(buffer_reference, std430, buffer_reference_align = 16) buffer FV4 { vec4 
 layout(push_constant) uniform P { F32 q; F32 pool; F32 score; I32 step; int r0; uint rows; uint nbs; uint top; } p;
 const float INV_SQRT128 = 0.08838834764831845;
 shared vec4 sq[8 * 4 * 32];
+float warp_sum_bf(float v) { for (uint o = 16u; o > 0u; o >>= 1) v += subgroupShuffleXor(v, o); return v; }
 void main() {
     uint r1 = gl_WorkGroupID.y * 8u, n = min(8u, p.rows - r1), p0 = uint(p.step.v[0] + p.r0) + r1;
     uint w = WARP, lane = LANE, nbm = (p0 + n) / 4u;
@@ -26,7 +27,7 @@ void main() {
             float s = 0.0;
             [[unroll]] for (uint h = 0u; h < 4u; h++) {
                 float d = dot(sq[(j * 4u + h) * 32u + lane], k);
-                s += max(warp_sum(d), 0.0);
+                s += max(warp_sum_bf(d), 0.0);
             }
             if (lane == 0u) p.score.v[(r1 + j) * p.nbs + b] = s * INV_SQRT128;
         }

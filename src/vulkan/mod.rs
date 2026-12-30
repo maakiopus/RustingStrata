@@ -3544,8 +3544,15 @@ impl Backend for Vk {
     }
     fn qsa_select(&self, q: u64, pool: u64, score: u64, sel: u64, mask: u64, step: u64, r0: usize, rows: usize, nbs: usize, top: usize, sst: usize, mw: usize, _win: usize, _par: bool) -> anyhow::Result<()> {
         // `_win` (a sliding K/V window) is always 0 here: a QSA model on Vulkan opens none (`kv_reserve`).
-        if rows > 8 {
+        if rows > 8 && self.0.smem_limit >= 32768 {
             self.run("qsa_score_s", &[], [64, rows.div_ceil(16), 1], &[&q, &pool, &score, &step, &(r0 as i32), &(rows as u32), &(nbs as u32), &(top as u32)])?;
+        } else if rows > 8 {
+            for r in (0..rows).step_by(8) {
+                let nr = (rows - r).min(8);
+                let qr = q + (4 * 512 * r) as u64;
+                let sr = score + (4 * nbs * r) as u64;
+                self.run("qsa_score", &[], [64, nr.div_ceil(8), 1], &[&qr, &pool, &sr, &step, &((r0 + r) as i32), &(nr as u32), &(nbs as u32), &(top as u32)])?;
+            }
         } else {
             self.run("qsa_score", &[], [64, rows.div_ceil(8), 1], &[&q, &pool, &score, &step, &(r0 as i32), &(rows as u32), &(nbs as u32), &(top as u32)])?;
         }
@@ -3830,6 +3837,12 @@ mod tests {
 
     /// Vulkan's QSA gather is opt-in: unset, zero and invalid values keep the tile sweep, a positive threshold turns
     /// it on, and an unsupported K/V layout keeps it off.
+    #[test]
+    #[test]
+    fn vulkan_qsa_score_s_fits_32kb() {
+        assert_eq!(spv_smem::shared_bytes("qsa_score_s", &[], 0).unwrap(), 32768);
+    }
+
     #[test]
     fn vk_qsa_gather_requires_a_positive_explicit_threshold() {
         assert_eq!(super::vk_qsa_gather_min(None, true), None);
