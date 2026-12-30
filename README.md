@@ -8,35 +8,29 @@ step and no ggml, and it has a chat page and an OpenAI-compatible server.
 
 ## RDNA2 fork (gfx1031)
 
-This is an RDNA2-focused fork of RustingStrata, tested on gfx1031 (AMD Radeon RX 6700 XT 12 GB) with Linux, RADV and Mesa 26.3.3. The upstream documentation below still applies, with the RDNA2 kernel changes and measurements in this section.
+This fork targets AMD RDNA2 and is tested on gfx1031 (Radeon RX 6700 XT 12 GB) with Linux, RADV and Mesa 26.3.3. Kernel details are in [docs/AMD.md](docs/AMD.md#rdna2-gfx1030-to-gfx1032).
+
+> **Note:** gfx1030 and gfx1032 are untested on hardware.
 
 Kernel changes over upstream:
 
-- Vulkan prefill GEMM (`gemmi_r2`, `gemm_f_r2`): RDNA2 4x4 register tiles, 9-uvec2 padded LDS rows, paired 64-bit LDS loads, and scale/min loads deferred past the dot loop (80 VGPR, 12 waves per SIMD on Qwen4).
+- Vulkan prefill GEMM (`gemmi_r2`, `gemm_f_r2`): RDNA2 4x4 register tiles, 9-uvec2 padded LDS rows, paired 64-bit LDS loads, and scale/min loads deferred past the dot loop.
 - Vulkan QSA gather prefill (`attn_prefill_gather`, `STRATA_VK_QSA_GATHER=4096`): query-head groups of 4, transposed query layout, K/V prefetch per 32-cell chunk, and double-buffered score/weight shared memory.
-- Vulkan Inkling 2 Mini tile attention (`ink_attn_prefill_tile`): 512 threads, two keys per step with 16-lane reductions.
+- Vulkan Inkling 2 Mini tile attention (`ink_attn_prefill_tile`): 512 threads and two keys per step with 16-lane reductions.
 - Vulkan `quant_q8`: 16-byte loads and stores with alignment guards.
 - HIP: RDNA2 int8 prefill and wave32 QSA gather enabled by default on gfx1030 to gfx1032; see [docs/HIP.md](docs/HIP.md).
 
-> **Note:** Kernel changes and measurements cover gfx1031. gfx1030 and gfx1032 are untested on hardware. See [docs/AMD.md](docs/AMD.md#rdna2-gfx1030-to-gfx1032) for the kernel details.
+### Qwen4 Swift benchmarks
 
-### Benchmark results
+Host: AMD Ryzen 5 5600G, 38 GiB RAM, AMD Radeon RX 6700 XT 12 GB, RADV (Mesa 26.3.3). Model: Qwen4 Swift IQ3_XXS (Qwen4-35B-A3B with PLE n-gram table). Measurements use `rustingstrata bench --gpu --backend vulkan`, `STRATA_VK_QSA_GATHER=4096`, `--spec-type suffix`.
 
-Host: AMD Ryzen 5 5600G, 38 GiB RAM, AMD Radeon RX 6700 XT 12 GB, Linux, RADV (Mesa 26.3.3). Values are `rustingstrata bench` results with Vulkan unless noted.
+| Prompt | Context | Chunk | Prefill (tok/s) | Decode (tok/s) |
+|---:|---:|---:|---:|---:|
+| 10K | 16384 | 8192 | 1717 | 275 |
+| 32K | 36864 | 8192 | 1632 | 259 |
+| 256K | 262144 | 4096 | 1104 | 151 |
 
-| Model | Workload | Prefill (tok/s) | Decode (tok/s) |
-|---|---|---:|---:|
-| Qwen4 Swift IQ3_XXS (Qwen4-35B-A3B, PLE n-gram), 10K prompt, ctx 16384, chunk 8192, `--spec-type suffix` | `--pp 10240 --tg 128` | 1717 | 275 |
-| Qwen4 Swift IQ3_XXS, 32K prompt, ctx 36864, chunk 8192, `--spec-type suffix` | `--pp 32768 --tg 128` | 1632 | 259 |
-| Qwen4 Swift IQ3_XXS, 256K prompt, ctx 262144, chunk 4096, `--spec-type suffix` | `--pp 262144 --tg 16` | 1104 | 151 |
-| Inkling 2 Mini Huihui IQ3_XXS | `--pp 4096 --tg 64` | 872 | 56 |
-| MiMo-V2.6-Distill-Qwen-9B Q5_K_M | `--pp 2048 --tg 32` | 985 | 44 |
-| Gemma 4 26B-A4B QAT UD-Q4_K_XL, `STRATA_G4_RESIDENT=1 --vram-margin 512` | `--pp 512 --tg 32` | 567 | 55 |
-
-- Qwen4 Swift measurements use `STRATA_VK_QSA_GATHER=4096`. The 32K row and the 10K 1726 tok/s result use `--vram-margin 128` (10K: ctx 16384, chunk 8192).
-- Qwen4 decode uses `--spec-type suffix`; the Inkling, MiMo and Gemma 4 rows do not use drafting.
-- Gemma 4 defaults to the host path without `STRATA_G4_RESIDENT=1`: 61 tok/s prefill and 10 tok/s decode at the same 512-token prompt.
-- HIP RDNA2 Qwen4 Swift at `pp 512`: 1111 tok/s with the default int8 path, 518 tok/s with `STRATA_HIP_RDNA2=0`.
+> **Note:** The 32K row uses `--vram-margin 128`; at 10K the same option measured 1726 tok/s.
 
 Supported models: [Qwen3](docs/MODELS.md#qwen-models), [Qwen3-Next](docs/MODELS.md#qwen-models),
 [Qwen3.5/3.6](docs/MODELS.md#qwen-models), [Qwen3.8-Flash-Next](docs/MODELS.md#qwen-models),
