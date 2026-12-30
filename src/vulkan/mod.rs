@@ -127,6 +127,9 @@ const SPV: &[(&str, &[u8])] = &[
     ("quant_xq", include_bytes!("spv/quant_xq.spv")),
     ("qsa_pool", include_bytes!("spv/qsa_pool.spv")),
     ("qsa_score", include_bytes!("spv/qsa_score.spv")),
+    ("qsa_sel_hist", include_bytes!("spv/qsa_sel_hist.spv")),
+    ("qsa_sel_count", include_bytes!("spv/qsa_sel_count.spv")),
+    ("qsa_sel_write", include_bytes!("spv/qsa_sel_write.spv")),
     ("qsa_score_s", include_bytes!("spv/qsa_score_s.spv")),
     ("qsa_select", include_bytes!("spv/qsa_select.spv")),
     ("rms_norm", include_bytes!("spv/rms_norm.spv")),
@@ -258,13 +261,22 @@ const SPV_NOFP64: &[(&str, &[u8])] = &[
 
 /// The device, a scratch buffer of XQ bytes for x quantized by `quant_xq` when an op does that itself, the IQ lookup
 /// tables (`iq_tables`), the growable q8 rows for `gemmi` prefill, a fixed q8 buffer for `<= TMAX` graphed forwards,
-/// and the split-K slices of batched-decode GEMMs (`SPLIT_SCR` bytes, made at first use).
-pub struct Vk(Arc<Inner>, Buf, Buf, Mutex<(Buf, Option<[u64; 4]>)>, Mutex<(Buf, Option<[u64; 4]>)>, Mutex<Option<Buf>>);
+/// and the split-K slices of batched-decode GEMMs (`SPLIT_SCR` bytes, made at first use), and the multi-block QSA
+/// selection scratch (`QSEL_SCR` bytes, made at first use).
+pub struct Vk(Arc<Inner>, Buf, Buf, Mutex<(Buf, Option<[u64; 4]>)>, Mutex<(Buf, Option<[u64; 4]>)>, Mutex<Option<Buf>>, Mutex<Option<Buf>>);
 
 /// Split-K scratch of a batched GEMM: ks * nd * rows floats, ks chosen so ks * workgroups <= SPLIT_WG (so it fits:
 /// rows <= 64 g0 and nd <= 64 g1). 224, 448 and 896 measured alike at 16 rows; 448 was best at 64.
 const SPLIT_WG: usize = 448;
 const SPLIT_SCR: usize = SPLIT_WG * 64 * 64 * 4;
+
+/// Parallel QSA selection (`qsa_sel_*`): scratch layout and rows per launch, as in kernels.cu's HIP path.
+const QSEL_G: usize = 256;
+const QSEL_PUB: usize = 3 * 2048;
+const QSEL_CNT: usize = QSEL_PUB + 8;
+const QSEL_ROW: usize = QSEL_CNT + 2 * QSEL_G;
+const QSEL_ROWS: usize = 8;
+const QSEL_SCR: usize = QSEL_ROWS * QSEL_ROW * 4;
 
 /// The IQ lookup tables in one buffer, and the `tables.glsl` that names each at its offset from the buffer's address
 /// (spec constants 3 and 4). As GLSL const arrays the tables went to per-thread local memory on NVIDIA, which made
@@ -1131,9 +1143,11 @@ impl Vk {
             Mutex::new((Buf::new(0, 0, ()), None)),
             Mutex::new((Buf::new(0, 0, ()), None)),
             Default::default(),
+            Default::default(),
         );
         v.1 = v.buf(XQ, DEVICE)?.0;
         v.4.lock().unwrap().0 = v.alloc(1 << 20)?;
+        *v.6.lock().unwrap() = Some(v.alloc(QSEL_SCR)?);
         let t = iq_tables().0;
         v.2 = v.alloc(t.len())?;
         v.htod(&t, &v.2, 0)?;
@@ -2159,6 +2173,14 @@ fn qsa_score_gx(nbs: usize) -> usize {
     if nbs >= 16384 { 512 } else { 64 }
 }
 
+/// Slices per row for the multi-block QSA selection, divided across rows; STRATA_VK_QSA_SLICES sets the
+/// one-row count (default 32, measured best on the 40-CU test card).
+fn qsa_slices(rows: usize) -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let n = *N.get_or_init(|| std::env::var("STRATA_VK_QSA_SLICES").ok().and_then(|v| v.parse().ok()).unwrap_or(32usize));
+    (n / rows.max(1)).clamp(1, QSEL_G)
+}
+
 fn topk_spec(n: usize) -> &'static [u32] { if n <= 256 { &[0, 8] } else { &[] } }
 
 /// GPU span of a flush in timestamp ticks: from the first dispatch's start to the last one's end. 0 for a flush with no dispatches.
@@ -2217,8 +2239,10 @@ impl Backend for Vk {
             Mutex::new((Buf::new(0, 0, ()), None)),
             Mutex::new((Buf::new(0, 0, ()), None)),
             Default::default(),
+            Default::default(),
         );
         v.4.lock().unwrap().0 = v.alloc(1 << 20)?;
+        *v.6.lock().unwrap() = Some(v.alloc(QSEL_SCR)?);
         Ok(Box::new(v))
     }
 
@@ -3951,8 +3975,7 @@ impl Backend for Vk {
         let ts = (base as f64).powf(-2.0 / n_rot as f64);
         self.run("qsa_pool", &[], [t / 4 + 1, 1, 1], &[&ik, &ring, &pool, &w, &step, &Ts(ts, self.0.fp64), &(t as u32), &(n_rot as u32), &eps])
     }
-    fn qsa_select(&self, q: u64, pool: u64, score: u64, sel: u64, mask: u64, step: u64, r0: usize, rows: usize, nbs: usize, top: usize, sst: usize, mw: usize, _win: usize, _par: bool) -> anyhow::Result<()> {
-        // `_win` (a sliding K/V window) is always 0 here: a QSA model on Vulkan opens none (`kv_reserve`).
+    fn qsa_select(&self, q: u64, pool: u64, score: u64, sel: u64, mask: u64, step: u64, r0: usize, rows: usize, nbs: usize, top: usize, sst: usize, mw: usize, win: usize, par: bool) -> anyhow::Result<()> {
         if rows > 8 {
             let gy = rows.div_ceil(32).max(1);
             let gx = (64 / gy).max(1);
@@ -3961,7 +3984,25 @@ impl Backend for Vk {
             let gx = qsa_score_gx(nbs);
             self.run("qsa_score", &[], [gx, rows.div_ceil(8), 1], &[&q, &pool, &score, &step, &(r0 as i32), &(rows as u32), &(nbs as u32), &(top as u32)])?;
         }
-        self.run("qsa_select", &[], [rows, 1, 1], &[&score, &sel, &mask, &step, &(r0 as i32), &(nbs as u32), &(top as u32), &(sst as u32), &(mw as u32)])
+        if par && mw == 0 && rows > 0 && rows <= QSEL_ROWS && top > 0 {
+            let scr = self.6.lock().unwrap().as_ref().context("QSA selection scratch not allocated")?.addr();
+            let c = [qsa_slices(rows), rows, 1];
+            for d in 0..3i32 {
+                self.run("qsa_sel_hist", &[], c, &[&score, &scr, &step, &(r0 as i32), &(nbs as u32), &(top as u32), &(win as u32), &d])?;
+            }
+            self.run("qsa_sel_count", &[], c, &[&score, &scr, &step, &(r0 as i32), &(nbs as u32), &(top as u32), &(win as u32)])?;
+            self.run("qsa_sel_write", &[], c, &[&score, &sel, &scr, &step, &(r0 as i32), &(nbs as u32), &(top as u32), &(sst as u32), &(win as u32)])?;
+            return Ok(());
+        }
+        self.run("qsa_select", &[], [rows, 1, 1], &[&score, &sel, &mask, &step, &(r0 as i32), &(nbs as u32), &(top as u32), &(sst as u32), &(mw as u32), &(win as u32)])
+    }
+    fn qsa_par_min(&self) -> usize {
+        static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        *N.get_or_init(|| match std::env::var("STRATA_QSA_PAR").ok().and_then(|v| v.trim().parse().ok()) {
+            Some(0usize) => usize::MAX,
+            Some(n) => n,
+            None => 1,
+        })
     }
     fn router_topk(&self, p: u64, n: usize, k: usize, extra_scale: f32, ids: u64, wts: u64, t: usize, sigmoid: bool) -> anyhow::Result<()> {
         ensure!(n <= 512 && k <= 32, "router_topk: {n} experts, top {k}");
@@ -5065,12 +5106,12 @@ mod tests {
 
             // Warmup & time
             for _ in 0..5 {
-                vk.run("qsa_select", &[], [rows, 1, 1], &[&score_b.addr(), &sel_b.addr(), &0u64, &step_b.addr(), &0i32, &(nbs as u32), &(top as u32), &(sst as u32), &0u32]).unwrap();
+                vk.run("qsa_select", &[], [rows, 1, 1], &[&score_b.addr(), &sel_b.addr(), &0u64, &step_b.addr(), &0i32, &(nbs as u32), &(top as u32), &(sst as u32), &0u32, &0u32]).unwrap();
             }
             vk.sync().unwrap();
             let t0 = std::time::Instant::now();
             for _ in 0..50 {
-                vk.run("qsa_select", &[], [rows, 1, 1], &[&score_b.addr(), &sel_b.addr(), &0u64, &step_b.addr(), &0i32, &(nbs as u32), &(top as u32), &(sst as u32), &0u32]).unwrap();
+                vk.run("qsa_select", &[], [rows, 1, 1], &[&score_b.addr(), &sel_b.addr(), &0u64, &step_b.addr(), &0i32, &(nbs as u32), &(top as u32), &(sst as u32), &0u32, &0u32]).unwrap();
             }
             vk.sync().unwrap();
             let us = t0.elapsed().as_secs_f64() * 1e6 / 50.0;
@@ -5283,7 +5324,7 @@ mod tests {
             let poison_sel = vec![0x55aa_1234i32; rows * sst];
             let sel_b = vk.alloc(poison_sel.len() * 4).unwrap();
             vk.htod(unsafe { std::slice::from_raw_parts(poison_sel.as_ptr().cast::<u8>(), poison_sel.len() * 4) }, &sel_b, 0).unwrap();
-            vk.run("qsa_select", &[], [rows, 1, 1], &[&score_b.addr(), &sel_b.addr(), &0u64, &step_b.addr(), &0i32, &(nbs as u32), &(top as u32), &(sst as u32), &0u32]).unwrap();
+            vk.run("qsa_select", &[], [rows, 1, 1], &[&score_b.addr(), &sel_b.addr(), &0u64, &step_b.addr(), &0i32, &(nbs as u32), &(top as u32), &(sst as u32), &0u32, &0u32]).unwrap();
             let mut got_sel = vec![0i32; rows * sst];
             vk.dtoh(&sel_b, 0, unsafe { std::slice::from_raw_parts_mut(got_sel.as_mut_ptr().cast::<u8>(), got_sel.len() * 4) }).unwrap();
             for r in 0..rows {
@@ -5304,7 +5345,7 @@ mod tests {
             let poison_mask = vec![0xa5a5_5a5au32; rows * mw];
             let mask_b = vk.alloc(poison_mask.len() * 4).unwrap();
             vk.htod(unsafe { std::slice::from_raw_parts(poison_mask.as_ptr().cast::<u8>(), poison_mask.len() * 4) }, &mask_b, 0).unwrap();
-            vk.run("qsa_select", &[], [rows, 1, 1], &[&score_b.addr(), &0u64, &mask_b.addr(), &step_b.addr(), &0i32, &(nbs as u32), &(top as u32), &0u32, &(mw as u32)]).unwrap();
+            vk.run("qsa_select", &[], [rows, 1, 1], &[&score_b.addr(), &0u64, &mask_b.addr(), &step_b.addr(), &0i32, &(nbs as u32), &(top as u32), &0u32, &(mw as u32), &0u32]).unwrap();
             let mut got_mask = vec![0u32; rows * mw];
             vk.dtoh(&mask_b, 0, unsafe { std::slice::from_raw_parts_mut(got_mask.as_mut_ptr().cast::<u8>(), got_mask.len() * 4) }).unwrap();
             for r in 0..rows {

@@ -3292,7 +3292,7 @@ fn qsa_parallel_select_matches_single_block() {
     let tied: Vec<f32> = (0..4096).flat_map(|b| std::iter::repeat_n((b % 50) as f32, 128)).collect();
     let zeros: Vec<f32> = (0..4096).flat_map(|b| std::iter::repeat_n(if b % 16 == 0 { 1.0f32 } else { -1.0 }, 128)).collect();
     // (name, queries, pooled keys, blocks, first position, rows, window, rows that select)
-    let cases: [(&str, &[f32], &[f32], usize, usize, usize, usize, usize); 9] = [
+    let cases: [(&str, &[f32], &[f32], usize, usize, usize, usize, usize); 10] = [
         ("random 4096", &q_rand, &keys, 4096, 4 * 4096 - 1, 1, 0, 1),
         ("random 4096, 3 rows", &q_rand, &keys, 4096, 4 * 4096 - 3, 3, 0, 3),
         ("random 16384", &q_rand, &keys, 16384, 4 * 16384 - 1, 1, 0, 1),
@@ -3301,6 +3301,7 @@ fn qsa_parallel_select_matches_single_block() {
         ("tied", &ones, &tied, 4096, 4 * 4096 - 3, 3, 0, 3),
         ("zero threshold", &ones, &zeros, 4096, 4 * 4096 - 3, 3, 0, 3),
         ("window", &q_rand, &keys, 4096, 4 * 4096 - 3, 3, 4 * 3000 + 2, 3),
+        ("window shorter than a block", &q_rand, &keys, 4096, 4 * 4096 - 3, 3, 1, 0),
         ("dense rows", &q_rand, &keys, 4096, 4 * top + 1, 3, 0, 1),
     ];
     for (bk, gpu) in common::backends() {

@@ -1,0 +1,79 @@
+#version 460
+layout(local_size_x = 1024) in;
+#include "common.glsl"
+// Parallel QSA block selection: block (g, r) of a (slices, rows) grid owns slice g of row r's competing
+// blocks and adds its radix histogram of digit d (10, 11 and 11 bits from the top) to the row's scratch.
+layout(push_constant) uniform P { F32 score; U32 scr; I32 step; int r0; uint nbs; uint top; uint win; int d; } p;
+const uint QSEL_PUB = 3u * 2048u;
+const uint QSEL_CNT = QSEL_PUB + 8u;
+const uint QSEL_ROW = QSEL_CNT + 2u * 256u;
+shared uint hist[2048], ws[32], sbin, skk;
+
+uint block_scan(uint v, out uint tot) {
+    uint x = W64 ? warp_scan(v) : subgroupInclusiveAdd(v), w = WARP;
+    barrier();
+    if (LANE == 31) ws[w] = x;
+    barrier();
+    if (w == 0) ws[LANE] = W64 ? warp_scan(ws[LANE]) : subgroupInclusiveAdd(ws[LANE]);
+    barrier();
+    tot = ws[31];
+    return x - v + (w > 0 ? ws[w - 1] : 0);
+}
+
+bool qsel_slice(out uint pos, out uint nb, out uint i0, out uint i1) {
+    uint r = gl_WorkGroupID.y, g = gl_WorkGroupID.x, gx = gl_NumWorkGroups.x;
+    pos = uint(p.step.v[0] + p.r0) + r;
+    nb = (pos + 1u) / 4u;
+    uint lo = (p.win > 0u && pos + 1u > p.win) ? (pos + 1u - p.win + 3u) / 4u : 0u;
+    uint n = nb > lo ? nb - lo : 0u;
+    if (n <= p.top) return false;
+    uint sl = (n + gx - 1u) / gx;
+    i0 = min(nb, lo + g * sl);
+    i1 = min(nb, i0 + sl);
+    return true;
+}
+
+// thr and kk after digit d's histogram is complete; block 0 saves them for the next launch.
+uint qsel_digit(U32 row, uint rb, int d, uint top, out uint kk) {
+    uint ud = uint(d);
+    uint thr = d > 0 ? row.v[rb + QSEL_PUB + 2u * ud - 2u] : 0u;
+    uint k = d > 0 ? row.v[rb + QSEL_PUB + 2u * ud - 1u] : top;
+    uint hb = rb + ud * 2048u;
+    uint b = 2047u - 2u * gl_LocalInvocationID.x;
+    uint h0 = row.v[hb + b], h1 = row.v[hb + b - 1u], c = h0 + h1, tot;
+    uint e = block_scan(c, tot);
+    if (e < k && e + c >= k) {
+        bool first = e + h0 >= k;
+        sbin = first ? b : b - 1u;
+        skk = k - (first ? e : e + h0);
+    }
+    barrier();
+    thr |= sbin << (22u - 11u * ud);
+    kk = skk;
+    if (gl_WorkGroupID.x == 0u && gl_LocalInvocationID.x == 0u) {
+        row.v[rb + QSEL_PUB + 2u * ud] = thr;
+        row.v[rb + QSEL_PUB + 2u * ud + 1u] = skk;
+    }
+    return thr;
+}
+
+void main() {
+    uint pos, nb, i0, i1;
+    if (!qsel_slice(pos, nb, i0, i1)) return;
+    uint r = gl_WorkGroupID.y, tid = gl_LocalInvocationID.x;
+    uint rb = r * QSEL_ROW, sh = 22u - 11u * uint(p.d), kk;
+    uint thr = p.d > 0 ? qsel_digit(p.scr, rb, p.d - 1, p.top, kk) : 0u;
+    uint hi = p.d > 0 ? ~0u << (sh + 11u) : 0u;
+    for (uint b = tid; b < 2048u; b += 1024u) hist[b] = 0u;
+    barrier();
+    uint uo = r * p.nbs;
+    for (uint i = i0 + tid; i < i1; i += 1024u) {
+        uint u = floatBitsToUint(p.score.v[uo + i]);
+        if ((u & hi) == thr) atomicAdd(hist[(u >> sh) & 2047u], 1u);
+    }
+    barrier();
+    for (uint b = tid; b < 2048u; b += 1024u) {
+        uint c = hist[b];
+        if (c != 0u) atomicAdd(p.scr.v[rb + uint(p.d) * 2048u + b], c);
+    }
+}
