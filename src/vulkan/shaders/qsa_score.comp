@@ -9,12 +9,32 @@ layout(push_constant) uniform P { F32 q; F32 pool; F32 score; I32 step; int r0; 
 const float INV_SQRT128 = 0.08838834764831845;
 shared vec4 sq[8 * 4 * 32];
 float warp_sum_bf(float v) { for (uint o = 16u; o > 0u; o >>= 1) v += subgroupShuffleXor(v, o); return v; }
+float shfl32(float v, uint src) { return W64 ? subgroupShuffle(v, (gl_SubgroupInvocationID & ~31u) | src) : subgroupShuffle(v, src); }
 void main() {
     uint r1 = gl_WorkGroupID.y * 8u, n = min(8u, p.rows - r1), p0 = uint(p.step.v[0] + p.r0) + r1;
     uint w = WARP, lane = LANE, nbm = (p0 + n) / 4u;
     if (nbm <= p.top) return;
     FV4 q4 = FV4(uint64_t(p.q));
     FV4 pool4 = FV4(uint64_t(p.pool));
+    if (p.rows == 1u) {  // decode/verify row: keep the 4 heads in registers and scatter-reduce all 4 together
+        vec4 qh0 = q4.v[lane], qh1 = q4.v[32u + lane], qh2 = q4.v[64u + lane], qh3 = q4.v[96u + lane];
+        for (uint b = gl_WorkGroupID.x * 8u + w; b < nbm; b += gl_NumWorkGroups.x * 8u) {
+            vec4 k = pool4.v[b * 32u + lane];
+            float pv0 = dot(qh0, k), pv1 = dot(qh1, k), pv2 = dot(qh2, k), pv3 = dot(qh3, k);
+            bool hi = (lane & 16u) != 0u;
+            pv0 = (hi ? pv2 : pv0) + subgroupShuffleXor(hi ? pv0 : pv2, 16u);
+            pv1 = (hi ? pv3 : pv1) + subgroupShuffleXor(hi ? pv1 : pv3, 16u);
+            hi = (lane & 8u) != 0u;
+            pv0 = (hi ? pv1 : pv0) + subgroupShuffleXor(hi ? pv0 : pv1, 8u);
+            pv0 += subgroupShuffleXor(pv0, 4u);
+            pv0 += subgroupShuffleXor(pv0, 2u);
+            pv0 += subgroupShuffleXor(pv0, 1u);
+            float a0 = max(shfl32(pv0, 0u), 0.0), a1 = max(shfl32(pv0, 8u), 0.0);
+            float a2 = max(shfl32(pv0, 16u), 0.0), a3 = max(shfl32(pv0, 24u), 0.0);
+            if (lane == 0u) p.score.v[b] = ((a0 + a1) + a2 + a3) * INV_SQRT128;
+        }
+        return;
+    }
     for (uint i = gl_LocalInvocationID.x; i < n * 128u; i += 256u) {
         sq[i] = q4.v[r1 * 128u + i];
     }

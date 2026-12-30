@@ -23,7 +23,9 @@ void sb_step(F32 xd, U8 w, uint row, uint lane, uint s, bool full, inout precise
     uint lo, hi; float d, m;
     qw_sb(w, row * rowb(p.cols) + s * SBB, lane, full, lo, hi, d, m);
     [[unroll]] for (uint t = 0; t < NT; t++) {
-        uint o = (t * p.cols + s * 256) / 4 + lane * 2, a = p.xq.v[o], c = p.xq.v[o + 1];
+        uint o = (t * p.cols + s * 256) / 4 + lane * 2;
+        uvec2 xv = U32x2(uint64_t(p.xq) + uint64_t(o) * 4ul).v[0];
+        uint a = xv.x, c = xv.y;
         int dot = dotPacked4x8EXT(int(lo), int(a)) + dotPacked4x8EXT(int(hi), int(c));
         int sx = MIN ? (dotPacked4x8EXT(0x01010101, int(a)) + dotPacked4x8EXT(0x01010101, int(c))) : 0;
         float dx = xd.v[(t * p.cols + s * 256) / 32 + (lane >> 2)];

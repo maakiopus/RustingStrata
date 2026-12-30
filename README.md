@@ -16,7 +16,8 @@ Kernel changes over upstream:
 
 - Vulkan prefill GEMM (`gemmi_r2`, `gemm_f_r2`): RDNA2 4x4 register tiles, 9-uvec2 padded LDS rows, paired 64-bit LDS loads, scale/min loads deferred past the dot loop, and one block scale/min load per 16 values for Q8_0, Q4_K and Q5_K.
 - Vulkan QSA gather prefill (`attn_prefill_gather`, `STRATA_VK_QSA_GATHER=4096`): one workgroup per KV head with all 8 query heads when the model has 8 query heads per KV head, query registers hoisted across the 4 cells, transposed query layout, K/V prefetch per 32-cell chunk, and double-buffered score/weight shared memory.
-- Vulkan QSA indexer scores (`qsa_score`, `qsa_score_s`): 16-row scatter kernel for prefill chunks; bit-exact with the per-row kernel.
+- Vulkan QSA indexer scores (`qsa_score`, `qsa_score_s`): single-row decode path keeps the 4 query heads in registers and scatter-reduces them together; prefill chunks hold 4 rows per warp in registers and stage each 512 B pool row once in shared memory for 32 rows; bit-exact with the per-row kernel.
+- Vulkan decode: parallel PLE table row reads, `STRATA_PLE_TILE=256` keeps more experts GPU-resident, direct block-decode fast paths for Q8_0/Q4_K/Q5_K/IQ4_XS/IQ3_S/IQ3_XXS/IQ2_XXS/IQ2_XS/IQ2_S, 64-bit activation loads, and MoE combine layers skip the device-scope barrier unless an expert spilled to the CPU.
 - Vulkan Inkling 2 Mini tile attention (`ink_attn_prefill_tile`): 512 threads and two keys per step with 16-lane reductions.
 - Vulkan `quant_q8`: 16-byte loads and stores with alignment guards.
 - HIP: RDNA2 int8 prefill and wave32 QSA gather enabled by default on gfx1030 to gfx1032; see [docs/HIP.md](docs/HIP.md).
@@ -25,14 +26,14 @@ Kernel changes over upstream:
 
 Host: AMD Ryzen 5 5600G, 38 GiB RAM, AMD Radeon RX 6700 XT 12 GB, RADV (Mesa 26.3.3). Model: Qwen4 Swift IQ3_XXS (Qwen4-35B-A3B with PLE n-gram table). Measurements use `rustingstrata bench --gpu --backend vulkan`, `STRATA_VK_QSA_GATHER=4096`, `--spec-type suffix`.
 
-| Prompt | Context | Chunk | Prefill (tok/s) | Decode (tok/s) |
-|---:|---:|---:|---:|---:|
-| 10K | 16384 | 8192 | 1769 | 267 |
-| 32K | 36864 | 8192 | 1756 | 251 |
-| 100K | 131072 | 8192 | 1609 | 198 |
-| 256K | 262144 | 4096 | 1104 | 151 |
+| Prompt | Context | Chunk | Prefill (tok/s) | Decode suffix (tok/s) | Decode no draft (tok/s) |
+|---:|---:|---:|---:|---:|---:|
+| 10K | 16384 | 8192 | 1813 | 280 | — |
+| 32K | 36864 | 8192 | 1785 | 266 | 86.4 |
+| 100K | 131072 | 8192 | 1619 | 218 | 75.4 |
+| 256K | 262144 | 4096 | 1104 | 151 | — |
 
-> **Note:** Decode uses `--spec-type suffix` on the benchmark's repeated text; suffix acceptance on varied prose is much lower. The 256K row was measured before the latest gather and `gemmi_r2` changes.
+> **Note:** Measurements use `STRATA_PLE_TILE=256`. Decode suffix uses `--spec-type suffix` on the benchmark's repeated text (100% acceptance); it is not representative of varied prose. No-draft decode is the real proxy: 100K rose from 30.6 to 75.4 tok/s after parallel PLE reads, direct GEMV block decode and QSA score changes. The 256K row predates these changes.
 
 Supported models: [Qwen3](docs/MODELS.md#qwen-models), [Qwen3-Next](docs/MODELS.md#qwen-models),
 [Qwen3.5/3.6](docs/MODELS.md#qwen-models), [Qwen3.8-Flash-Next](docs/MODELS.md#qwen-models),

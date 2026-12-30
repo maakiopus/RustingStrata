@@ -22,7 +22,9 @@ shared bool s_dup;
 void sb_step(U8 w, F32 xd, uint row, uint lane, uint t, uint s, bool full, inout precise float acc) {
     uint lo, hi; float d, m;
     qw_sb(w, row * rowb(p.cols) + s * SBB, lane, full, lo, hi, d, m);
-    uint o = (t * p.cols + s * 256) / 4 + lane * 2, a = p.xq.v[o], c = p.xq.v[o + 1];
+    uint o = (t * p.cols + s * 256) / 4 + lane * 2;
+    uvec2 xv = U32x2(uint64_t(p.xq) + uint64_t(o) * 4ul).v[0];
+    uint a = xv.x, c = xv.y;
     int dot = dotPacked4x8EXT(int(lo), int(a)) + dotPacked4x8EXT(int(hi), int(c));
     int sx = MIN ? (dotPacked4x8EXT(0x01010101, int(a)) + dotPacked4x8EXT(0x01010101, int(c))) : 0;
     float dx = xd.v[(t * p.cols + s * 256) / 32 + (lane >> 2)];
@@ -36,7 +38,9 @@ void sb_step_multi(U8 w, F32 xd, uint row, uint lane, uint nm, uint t_reg[MAX_NM
     [[unroll]] for (uint u = 0; u < MAX_NM; u++) {
         if (u < nm) {
             uint t = t_reg[u];
-            uint o = (t * p.cols + s * 256) / 4 + lane * 2, a = p.xq.v[o], c = p.xq.v[o + 1];
+            uint o = (t * p.cols + s * 256) / 4 + lane * 2;
+            uvec2 xv = U32x2(uint64_t(p.xq) + uint64_t(o) * 4ul).v[0];
+            uint a = xv.x, c = xv.y;
             int dot = dotPacked4x8EXT(int(lo), int(a)) + dotPacked4x8EXT(int(hi), int(c));
             int sx = MIN ? (dotPacked4x8EXT(0x01010101, int(a)) + dotPacked4x8EXT(0x01010101, int(c))) : 0;
             float dx = xd.v[(t * p.cols + s * 256) / 32 + (lane >> 2)];
@@ -52,7 +56,9 @@ void sb_step_4(U8 w, F32 xd, uint row, uint lane, uint nm, uint t_reg[4], uint s
     [[unroll]] for (uint u = 0; u < 4; u++) {
         if (u < nm) {
             uint t = t_reg[u];
-            uint o = (t * p.cols + s * 256) / 4 + lane * 2, a = p.xq.v[o], c = p.xq.v[o + 1];
+            uint o = (t * p.cols + s * 256) / 4 + lane * 2;
+            uvec2 xv = U32x2(uint64_t(p.xq) + uint64_t(o) * 4ul).v[0];
+            uint a = xv.x, c = xv.y;
             int dot = dotPacked4x8EXT(int(lo), int(a)) + dotPacked4x8EXT(int(hi), int(c));
             int sx = MIN ? (dotPacked4x8EXT(0x01010101, int(a)) + dotPacked4x8EXT(0x01010101, int(c))) : 0;
             float dx = xd.v[(t * p.cols + s * 256) / 32 + (lane >> 2)];
@@ -125,10 +131,12 @@ void main() {
     if (MAX_NM <= 1u || nm <= 1u) {
         if (nsb == 2u && (p.cols & 255u) == 0u) {
             uint o0 = (t * p.cols) / 4u + lane * 2u;
-            uint a0 = p.xq.v[o0], c0 = p.xq.v[o0 + 1u];
+            uvec2 xv0 = U32x2(uint64_t(p.xq) + uint64_t(o0) * 4ul).v[0];
+            uint a0 = xv0.x, c0 = xv0.y;
             float dx0 = xd.v[(t * p.cols) / 32u + (lane >> 2u)];
             int sx0 = MIN ? (dotPacked4x8EXT(0x01010101, int(a0)) + dotPacked4x8EXT(0x01010101, int(c0))) : 0;
-            uint a1 = p.xq.v[o0 + 64u], c1 = p.xq.v[o0 + 65u];
+            uvec2 xv1 = U32x2(uint64_t(p.xq) + uint64_t(o0 + 64u) * 4ul).v[0];
+            uint a1 = xv1.x, c1 = xv1.y;
             float dx1 = xd.v[(t * p.cols) / 32u + 8u + (lane >> 2u)];
             int sx1 = MIN ? (dotPacked4x8EXT(0x01010101, int(a1)) + dotPacked4x8EXT(0x01010101, int(c1))) : 0;
             uint rb = rowb(p.cols);
@@ -172,12 +180,12 @@ void main() {
                 uint tr = t_reg[u];
                 uint o0 = (tr * p.cols) / 4u + lane * 2u;
                 uint d_off = (tr * p.cols) / 32u + (lane >> 2u);
-                a0[u] = (u < nm) ? p.xq.v[o0] : 0u;
-                c0[u] = (u < nm) ? p.xq.v[o0 + 1u] : 0u;
+                uvec2 xv0 = (u < nm) ? U32x2(uint64_t(p.xq) + uint64_t(o0) * 4ul).v[0] : uvec2(0u);
+                a0[u] = xv0.x; c0[u] = xv0.y;
                 dx0[u] = (u < nm) ? xd.v[d_off] : 0.0;
                 sx0[u] = (MIN && u < nm) ? (dotPacked4x8EXT(0x01010101, int(a0[u])) + dotPacked4x8EXT(0x01010101, int(c0[u]))) : 0;
-                a1[u] = (u < nm) ? p.xq.v[o0 + 64u] : 0u;
-                c1[u] = (u < nm) ? p.xq.v[o0 + 65u] : 0u;
+                uvec2 xv1 = (u < nm) ? U32x2(uint64_t(p.xq) + uint64_t(o0 + 64u) * 4ul).v[0] : uvec2(0u);
+                a1[u] = xv1.x; c1[u] = xv1.y;
                 dx1[u] = (u < nm) ? xd.v[d_off + 8u] : 0.0;
                 sx1[u] = (MIN && u < nm) ? (dotPacked4x8EXT(0x01010101, int(a1[u])) + dotPacked4x8EXT(0x01010101, int(c1[u]))) : 0;
             }

@@ -1006,7 +1006,7 @@ impl Vk {
         let intel = dev_props.vendor_id == 0x8086;
         let fuse_down = !intel;
         let fast_sum = intel && !crate::cuda::llama_numerics() && std::env::var("STRATA_VK_FAST_SUM").as_deref() == Ok("1");
-        let gemv_wgs = if intel { 128 } else { 0 };
+        let gemv_wgs = std::env::var("STRATA_VK_GEMV_WGS").ok().and_then(|v| v.parse().ok()).unwrap_or(if intel { 128 } else { 0 });
         let mm = tune_flag("STRATA_VK_MM", intel) && limits.max_compute_work_group_invocations >= 512;
         let has_sg = |n: u32| (sg.min_subgroup_size..=sg.max_subgroup_size).contains(&n);
         let mm_sg = if intel && sg.min_subgroup_size <= 8 { 8 } else { 32 };  // Intel: the smallest size, as llama.cpp
@@ -3544,17 +3544,13 @@ impl Backend for Vk {
     }
     fn qsa_select(&self, q: u64, pool: u64, score: u64, sel: u64, mask: u64, step: u64, r0: usize, rows: usize, nbs: usize, top: usize, sst: usize, mw: usize, _win: usize, _par: bool) -> anyhow::Result<()> {
         // `_win` (a sliding K/V window) is always 0 here: a QSA model on Vulkan opens none (`kv_reserve`).
-        if rows > 8 && self.0.smem_limit >= 32768 {
-            self.run("qsa_score_s", &[], [64, rows.div_ceil(16), 1], &[&q, &pool, &score, &step, &(r0 as i32), &(rows as u32), &(nbs as u32), &(top as u32)])?;
-        } else if rows > 8 {
-            for r in (0..rows).step_by(8) {
-                let nr = (rows - r).min(8);
-                let qr = q + (4 * 512 * r) as u64;
-                let sr = score + (4 * nbs * r) as u64;
-                self.run("qsa_score", &[], [64, nr.div_ceil(8), 1], &[&qr, &pool, &sr, &step, &((r0 + r) as i32), &(nr as u32), &(nbs as u32), &(top as u32)])?;
-            }
+        if rows > 8 {
+            let gy = rows.div_ceil(32).max(1);
+            let gx = (64 / gy).max(1);
+            self.run("qsa_score_s", &[], [gx, gy, 1], &[&q, &pool, &score, &step, &(r0 as i32), &(rows as u32), &(nbs as u32), &(top as u32)])?;
         } else {
-            self.run("qsa_score", &[], [64, rows.div_ceil(8), 1], &[&q, &pool, &score, &step, &(r0 as i32), &(rows as u32), &(nbs as u32), &(top as u32)])?;
+            let gx = if nbs >= 16384 { 128 } else { 64 };
+            self.run("qsa_score", &[], [gx, rows.div_ceil(8), 1], &[&q, &pool, &score, &step, &(r0 as i32), &(rows as u32), &(nbs as u32), &(top as u32)])?;
         }
         self.run("qsa_select", &[], [rows, 1, 1], &[&score, &sel, &mask, &step, &(r0 as i32), &(nbs as u32), &(top as u32), &(sst as u32), &(mw as u32)])
     }
@@ -3835,14 +3831,13 @@ mod tests {
         assert_eq!(evicted_vram_in(["pos:\t0\n".to_owned()].into_iter()), None);
     }
 
-    /// Vulkan's QSA gather is opt-in: unset, zero and invalid values keep the tile sweep, a positive threshold turns
-    /// it on, and an unsupported K/V layout keeps it off.
     #[test]
-    #[test]
-    fn vulkan_qsa_score_s_fits_32kb() {
-        assert_eq!(spv_smem::shared_bytes("qsa_score_s", &[], 0).unwrap(), 32768);
+    fn vulkan_qsa_score_s_fits_low_smem() {
+        assert_eq!(spv_smem::shared_bytes("qsa_score_s", &[], 0).unwrap(), 1024);
     }
 
+    /// Vulkan's QSA gather is opt-in: unset, zero and invalid values keep the tile sweep, a positive threshold turns
+    /// it on, and an unsupported K/V layout keeps it off.
     #[test]
     fn vk_qsa_gather_requires_a_positive_explicit_threshold() {
         assert_eq!(super::vk_qsa_gather_min(None, true), None);
@@ -4561,7 +4556,8 @@ mod tests {
         }
     }
 
-    /// Verify warp-cooperative `qw_sb` in `deq.glsl` for IQ4_XS, Q5_K, Q4_K, Q8_0, and IQ3_S against CPU dequantization.
+    /// Verify warp-cooperative `qw_sb` in `deq.glsl` for IQ4_XS, Q5_K, Q4_K, Q8_0, IQ3_S, IQ3_XXS, IQ2_XXS, IQ2_XS and IQ2_S
+    /// against CPU dequantization.
     /// Uses odd super-block counts (cols = 768 = 3 super-blocks) so odd rows exercise 2-byte-unaligned super-blocks too.
     #[test]
     fn vulkan_qw_sb_matches_cpu_dequant() {
@@ -4587,7 +4583,7 @@ mod tests {
             }
         }
 
-        for ty in [GgmlType::IQ4XS, GgmlType::Q5K, GgmlType::Q4K, GgmlType::Q8_0, GgmlType::IQ3S] {
+        for ty in [GgmlType::IQ4XS, GgmlType::Q5K, GgmlType::Q4K, GgmlType::Q8_0, GgmlType::IQ3S, GgmlType::IQ3XXS, GgmlType::IQ2XXS, GgmlType::IQ2XS, GgmlType::IQ2S] {
             let rb = ty.row_bytes(cols as u64);
             let mut raw = vec![0u8; rows * rb];
             for b in &mut raw { *b = next_u8(); }
@@ -4602,7 +4598,7 @@ mod tests {
                         buf[off + 1] = hi;
                     };
                     match ty {
-                        GgmlType::IQ4XS | GgmlType::IQ3S => fix_f16(&mut raw, base),
+                        GgmlType::IQ4XS | GgmlType::IQ3S | GgmlType::IQ3XXS | GgmlType::IQ2XXS | GgmlType::IQ2XS | GgmlType::IQ2S => fix_f16(&mut raw, base),
                         GgmlType::Q4K | GgmlType::Q5K => { fix_f16(&mut raw, base); fix_f16(&mut raw, base + 2); }
                         GgmlType::Q8_0 => { for k in 0..8 { fix_f16(&mut raw, base + k * 34); } }
                         _ => {}

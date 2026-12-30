@@ -41,12 +41,21 @@ KV head with all 8 query heads when a KV head has 8 query heads (G=8), otherwise
 non-rotated queries transposed in shared memory, hoists one head's 8 query values into registers for all 4 cells
 in the chunk, prefetches K and V rows together per 32-cell chunk, and double-buffers the score/weight arrays.
 
-On an RX 6700 XT (gfx1031, RADV, Mesa 26.3.3) with Qwen4 Swift IQ3_XXS, 10K prompt, chunk 8192, suffix drafting and
-`STRATA_VK_QSA_GATHER=4096`: attention trace time dropped from 2.149 to 1.029 s (-52%) and prefill rose from 1645
-to 1769 tok/s (+7.5%) after the gather, gemmi_r2 and QSA changes; 32K reached 1756 tok/s. A 100K prompt at context
-131072 measured 1609 tok/s prefill and 198 tok/s suffix-verify decode, with GPU kernel time down from 131.48 to
-120.57 s (-8.3%) at the same settings. The HIP backend
-also enables its RDNA2 int8 prefill and wave32 QSA gather by default on gfx1030..gfx1032; see [HIP.md](HIP.md).
+The QSA indexer's prefill kernel (`qsa_score_s`) keeps 4 query rows x 4 heads per warp in registers and stages each
+512 B pool row once in shared memory for a 32-row workgroup; the single-row decode path (`qsa_score`) keeps its four
+heads in registers and scatter-reduces them together. Both stay bit-identical to the per-row kernel. Decode GEMV
+(`gemv_q`, `moe_gemv_q`, `moe_down_combine`) uses direct block-field loads for the common quant types and 64-bit
+activation loads; PLE table rows are read in parallel for single tokens (the model's n-gram table is a 39 GB mapped
+file and each token touches 16 cold rows). `STRATA_PLE_TILE=256` shrinks the prefill slab from 2183 to 1345 MB at
+chunk 8192, keeping 4880 instead of 4136 experts resident at 131072 context.
+
+On an RX 6700 XT (gfx1031, RADV, Mesa 26.3.3) with Qwen4 Swift IQ3_XXS and `STRATA_VK_QSA_GATHER=4096`:
+10K suffix-draft prompt 1813 tok/s prefill and 280 tok/s verify decode; 32K 1785 / 266; 100K at context 131072
+1619 / 218 (64/64 suffix drafts accepted on repeated benchmark text). No-draft decode, the real proxy for varied
+prose, measured 86.4 tok/s at 32K and 75.4 tok/s at 100K (up from 30.6 tok/s with serial PLE reads); prefill at
+100K stayed roughly flat as the slab freed more experts. Attention trace time for 10K dropped from 2.149 to 1.029 s
+(-52%). Run-to-run prefill variance on this box is about ±0.5%. The HIP backend also enables its RDNA2 int8 prefill
+and wave32 QSA gather by default on gfx1030..gfx1032; see [HIP.md](HIP.md).
 
 ## Known issues
 

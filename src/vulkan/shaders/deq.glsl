@@ -25,16 +25,20 @@ float ue4m3(uint x) {
 #ifdef SHARED_TABLES
 // Sized by T (1 entry for the other types), so only the table in use takes shared memory.
 shared uint s_g3[T == 21 ? 512 : (T == 18 ? 256 : 1)];
-shared uint64_t s_g2[T == 22 ? 1024 : 1];
+shared uint64_t s_g2[T == 22 ? 1024 : (T == 17 ? 512 : (T == 16 ? 256 : 1))];
 // IQ4_NL / IQ4_XS / NVFP4: the values of two codes (the low nibble of the index, then the high) as the two low bytes.
 shared uint s_iq4[T == 20 || T == 23 || T == 40 ? 256 : 1];
 #define IQ3S_GRID s_g3
 #define IQ3XXS_GRID s_g3
 #define IQ2S_GRID s_g2
+#define IQ2XS_GRID s_g2
+#define IQ2XXS_GRID s_g2
 #else
 #define IQ3S_GRID iq3s_grid
 #define IQ3XXS_GRID iq3xxs_grid
 #define IQ2S_GRID iq2s_grid
+#define IQ2XS_GRID iq2xs_grid
+#define IQ2XXS_GRID iq2xxs_grid
 void load_tables() {}  // the tables come from the buffer
 #endif
 
@@ -102,6 +106,8 @@ uvec2 ld8(U8 w, uint o) {
 #ifdef SHARED_TABLES
 void load_tables() {
     uint li = gl_LocalInvocationIndex, n = gl_WorkGroupSize.x * gl_WorkGroupSize.y * gl_WorkGroupSize.z;
+    if (T == 16) { for (uint i = li; i < 256; i += n) s_g2[i] = iq2xxs_grid[i]; barrier(); }
+    if (T == 17) { for (uint i = li; i < 512; i += n) s_g2[i] = iq2xs_grid[i]; barrier(); }
     if (T == 18) { for (uint i = li; i < 256; i += n) s_g3[i] = iq3xxs_grid[i]; barrier(); }
     if (T == 21) { for (uint i = li; i < 512; i += n) s_g3[i] = iq3s_grid[i]; barrier(); }
     if (T == 22) { for (uint i = li; i < 1024; i += n) s_g2[i] = iq2s_grid[i]; barrier(); }
@@ -192,14 +198,14 @@ void iq_grid(U8 w, uint b, uint ib, uint l, out uint g0, out uint g1, out uint s
         uint64_t g;
         if (T == 16) {
             uint aux = ld32(w, b + 6 + 8 * ib);
-            g = iq2xxs_grid[u8_(w, b + 2 + 8 * ib + l)];
+            g = IQ2XXS_GRID[u8_(w, b + 2 + 8 * ib + l)];
             sg = ksign((aux >> (7 * l)) & 127);
             d = ldh(w, b) * (0.5 + float(aux >> 28)) * 0.25;
         } else {
             uint sc = u8_(w, b + (T == 22 ? 74 : 66) + ib);
             if (T == 17) {
                 uint k = ld16(w, b + 2 + 2 * (4 * ib + l));
-                g = iq2xs_grid[k & 511];
+                g = IQ2XS_GRID[k & 511];
                 sg = ksign(k >> 9);
             } else {
                 g = IQ2S_GRID[u8_(w, b + 2 + 4 * ib + l) | ((u8_(w, b + 66 + ib) << (8 - 2 * l)) & 0x300)];
@@ -364,96 +370,69 @@ void qw(U8 w, uint b, uint sub, out uint lo, out uint hi, out float d, out float
 
 // Shuffle within a logical 32-lane warp (works on both wave32 and wave64).
 uint shfl32(uint v, uint src) { return subgroupShuffle(v, W64 ? ((gl_SubgroupInvocationID & ~31u) | src) : src); }
-uint q8_w(uint w0, uint w1, uint w2, uint idx) {
-    uint a = shfl32(w0, idx & 31u);
-    uint b = shfl32(w1, idx & 31u);
-    uint c = shfl32(w2, idx & 3u);
-    return idx < 32u ? a : (idx < 64u ? b : c);
-}
 
 // Warp-cooperative super-block dequantization for GEMV (all 32 lanes of the logical warp pass the same w and b, with sub = LANE).
 // `full` is true for whole 256-element super-blocks; partial tail super-blocks keep the scalar per-lane path.
 void qw_sb(U8 w, uint b, uint sub, bool full, out uint lo, out uint hi, out float d, out float m) {
 #ifdef SHARED_TABLES
-    if (full && T == 23) {  // IQ4_XS (136 bytes, 8-aligned): uniform header + 1 coalesced U32 load per lane (128 B qs) + LDS LUT
+    if (full && T == 23) {  // IQ4_XS (136 bytes, 8-aligned): header + one 8-byte qs load per lane + LDS LUT
         m = 0.0;
         uint64_t base = uint64_t(w) + b;
         uvec2 hd = U32x2(base).v[0];
-        uint cw = U32(base + 8ul).v[sub];
-        uint ib = sub >> 2u, widx = 4u * ib + 2u * (sub & 1u);
+        uint ib = sub >> 2u;
         uint ls = ((hd.y >> (4u * ib)) & 15u) | (((hd.x >> (16u + 2u * ib)) & 3u) << 4u);
         d = h2f(hd.x & 0xFFFFu) * float(int(ls) - 32);
-        uint vx = shfl32(cw, widx), vy = shfl32(cw, widx + 1u);
+        uvec2 qv = ld8(w, b + 8u + 16u * ib + 8u * (sub & 1u));
         uint sh = (sub & 3u) < 2u ? 0u : 4u;
-        uint a = (vx >> sh) & 0x0F0F0F0Fu, c = (vy >> sh) & 0x0F0F0F0Fu;
+        uint a = (qv.x >> sh) & 0x0F0F0F0Fu, c = (qv.y >> sh) & 0x0F0F0F0Fu;
         lo = s_iq4[(a & 15u) | ((a >> 4u) & 0xF0u)] | (s_iq4[((a >> 16u) & 15u) | ((a >> 20u) & 0xF0u)] << 16u);
         hi = s_iq4[(c & 15u) | ((c >> 4u) & 0xF0u)] | (s_iq4[((c >> 16u) & 15u) | ((c >> 20u) & 0xF0u)] << 16u);
         return;
     }
 #endif
-    if (full && (T == 12 || T == 13)) {  // Q4_K (144 B) / Q5_K (176 B), 8-aligned: uniform header + 1 coalesced U32 load per lane for qs (+ 8 words qh for Q5_K)
+    if (full && (T == 12 || T == 13)) {  // Q4_K (144 B) / Q5_K (176 B), 8-aligned: header + direct 8-byte qs/qh loads per lane
         uint64_t base = uint64_t(w) + b;
-        U32 u = U32(base);
-        uint dm = u.v[0], sc1 = u.v[1], sc2 = u.v[2], sc3 = u.v[3];
-        uint j = sub >> 3u, h = (sub >> 2u) & 1u, r_w = 2u * (sub & 3u), bit = sub >> 2u;
+        uvec2 u01 = U32x2(base).v[0], u23 = U32x2(base + 8ul).v[0];
+        uint dm = u01.x, sc1 = u01.y, sc2 = u23.x, sc3 = u23.y;
+        uint j = sub >> 3u, h = (sub >> 2u) & 1u, q = sub & 3u, bit = sub >> 2u;
         uint sh = 8u * (bit & 3u), sa = (sc1 >> sh) & 255u, sc = (sc2 >> sh) & 255u, se = (sc3 >> sh) & 255u;
         uint s = bit < 4u ? (sa & 63u) : ((se & 15u) | ((sa >> 6u) << 4u));
         uint mi = bit < 4u ? (sc & 63u) : ((se >> 4u) | ((sc >> 6u) << 4u));
         d = h2f(dm & 0xFFFFu) * float(s);
         m = h2f(dm >> 16u) * float(mi);
-        uint qs_w = U32(base + (T == 12u ? 16ul : 48ul)).v[sub];
-        uint vx = shfl32(qs_w, 8u * j + r_w), vy = shfl32(qs_w, 8u * j + r_w + 1u);
-        lo = (vx >> (4u * h)) & 0x0F0F0F0Fu;
-        hi = (vy >> (4u * h)) & 0x0F0F0F0Fu;
+        uvec2 qv = ld8(w, b + (T == 12u ? 16u : 48u) + 32u * j + 8u * q);
+        lo = (qv.x >> (4u * h)) & 0x0F0F0F0Fu;
+        hi = (qv.y >> (4u * h)) & 0x0F0F0F0Fu;
         if (T == 13u) {
-            uint qh_w = sub < 8u ? U32(base + 16ul).v[sub] : 0u;
-            uint qhx = shfl32(qh_w, r_w), qhy = shfl32(qh_w, r_w + 1u);
-            lo |= ((qhx >> bit) & 0x01010101u) << 4u;
-            hi |= ((qhy >> bit) & 0x01010101u) << 4u;
+            uvec2 qh = ld8(w, b + 16u + 8u * q);
+            lo |= ((qh.x >> bit) & 0x01010101u) << 4u;
+            hi |= ((qh.y >> bit) & 0x01010101u) << 4u;
         }
         return;
     }
-    if (full && T == 8) {  // Q8_0 (272 B = 68 U32 words from 2-aligned base): 2.15 coalesced U32 loads per lane + register shuffles
+    if (full && T == 8) {  // Q8_0 (272 B, 2-aligned): branchless 8 value bytes per lane without reading past a block
         m = 0.0;
-        uint64_t addr = uint64_t(w) + b, base4 = addr & ~3ul;
-        bool unal = (addr & 2ul) != 0ul;
-        uint raw0 = U32(base4).v[sub];
-        uint raw1 = U32(base4).v[32u + sub];
-        uint raw2 = sub < 5u ? U32(base4).v[min(64u + sub, unal ? 68u : 67u)] : 0u;
-        uint s0 = shfl32(raw0, min(sub + 1u, 31u)), s1_0 = shfl32(raw1, 0u);
-        uint next0 = sub < 31u ? s0 : s1_0;
-        uint s1 = shfl32(raw1, min(sub + 1u, 31u)), s2_0 = shfl32(raw2, 0u);
-        uint next1 = sub < 31u ? s1 : s2_0;
-        uint next2 = shfl32(raw2, min(sub + 1u, 4u));
-        uint w0 = unal ? ((raw0 >> 16u) | (next0 << 16u)) : raw0;
-        uint w1 = unal ? ((raw1 >> 16u) | (next1 << 16u)) : raw1;
-        uint w2 = unal ? ((raw2 >> 16u) | (next2 << 16u)) : raw2;
-        uint ib = sub >> 2u, l = sub & 3u;
-        bool odd = (ib & 1u) != 0u;
-        uint word_d = 17u * (ib >> 1u) + (odd ? 8u : 0u);
-        uint dw = q8_w(w0, w1, w2, word_d);
-        d = h2f(odd ? (dw >> 16u) : (dw & 0xFFFFu));
-        uint wi = word_d + (odd ? 1u : 0u) + 2u * l;
-        uint v0 = q8_w(w0, w1, w2, wi);
-        uint v1 = q8_w(w0, w1, w2, wi + 1u);
-        uint v2 = q8_w(w0, w1, w2, min(wi + 2u, 67u));
-        lo = odd ? v0 : ((v0 >> 16u) | (v1 << 16u));
-        hi = odd ? v1 : ((v1 >> 16u) | (v2 << 16u));
+        uint blk = sub >> 2u, q = sub & 3u;
+        uint p = b + 34u * blk;
+        d = ldh(w, p);
+        uint64_t a = uint64_t(w) + p + 2u + 8u * q;
+        uint64_t a0 = a & ~3ul;
+        uint sh = (a & 2ul) != 0ul ? 16u : 0u;
+        uint w0 = U32(a0).v[0], w1 = U32(a0 + 4ul).v[0];
+        uint w2 = uint(U16(a0 + (sh != 0u ? 8ul : 4ul)).v[0]);
+        w2 &= sh != 0u ? 0xFFFFu : 0u;
+        lo = (w0 >> sh) | ((sh != 0u ? w1 : 0u) << 16u);
+        hi = (w1 >> sh) | (w2 << 16u);
         return;
     }
-    if (full && T == 21) {  // IQ3_S (110 B = 28 U32 words from 4-aligned base): 1 coalesced U32 load per lane + LDS grid
+    if (full && T == 21) {  // IQ3_S (110 B): direct field loads + LDS grid
         m = 0.0;
-        uint64_t addr = uint64_t(w) + b, base4 = addr & ~3ul;
-        uint align_sh = uint(addr & 2ul) * 8u;
-        uint raw = U32(base4).v[min(sub, 27u)];
-        uint next_raw = shfl32(raw, min(sub + 1u, 27u));
-        float d0 = h2f((shfl32(raw, 0u) >> align_sh) & 0xFFFFu);
-        uint w32 = align_sh == 0u ? ((raw >> 16u) | (next_raw << 16u)) : next_raw;
         uint ib = sub >> 2u, l = sub & 3u;
-        uint qq = (shfl32(w32, sub >> 1u) >> ((sub & 1u) * 16u)) & 0xFFFFu;
-        uint hb = (shfl32(w32, 16u + (ib >> 2u)) >> (8u * (ib & 3u))) & 255u;
-        uint sg = (shfl32(w32, 18u + ib) >> (8u * l)) & 255u;
-        uint sc = (shfl32(w32, 26u) >> (4u * ib)) & 15u;
+        float d0 = ldh(w, b);
+        uint qq = ld16(w, b + 2u + 2u * sub);
+        uint hb = u8_(w, b + 66u + ib);
+        uint sg = u8_(w, b + 74u + sub);
+        uint sc = (u8_(w, b + 106u + (ib >> 1u)) >> (4u * (ib & 1u))) & 15u;
         d = d0 * float(1u + 2u * sc);
         uint g0 = IQ3S_GRID[(qq & 255u) | ((hb << (8u - 2u * l)) & 256u)];
         uint g1 = IQ3S_GRID[(qq >> 8u) | ((hb << (7u - 2u * l)) & 256u)];
@@ -480,20 +459,42 @@ void qw_sb(U8 w, uint b, uint sub, bool full, out uint lo, out uint hi, out floa
         hi = pack4(8 * sb(uint(g >> 32u)) + delt, 8 * sb(uint(g >> 40u)) + delt, 8 * sb(uint(g >> 48u)) + delt, 8 * sb(uint(g >> 56u)) + delt);
         return;
     }
-    if (full && T == 16) {  // IQ2_XXS (66 bytes = 17 uint32 words from 4-aligned base)
+    if (full && T == 16) {  // IQ2_XXS (66 B): direct field loads + LDS grid
         m = 0.0;
-        uint64_t addr = uint64_t(w) + b, base4 = addr & ~3ul;
-        uint align_sh = uint(addr & 2ul) * 8u;
-        uint raw = sub < 17u ? U32(base4).v[sub] : 0u;
-        uint next_raw = shfl32(raw, min(sub + 1u, 16u));
-        float d0 = h2f((shfl32(raw, 0u) >> align_sh) & 0xFFFFu);
-        uint w32 = align_sh == 0u ? ((raw >> 16u) | (next_raw << 16u)) : next_raw;
         uint ib = sub >> 2u, l = sub & 3u;
-        uint qs_b = (shfl32(w32, 2u * ib) >> (8u * l)) & 255u;
-        uint aux = shfl32(w32, 2u * ib + 1u);
-        uint64_t g = iq2xxs_grid[qs_b];
+        float d0 = ldh(w, b);
+        uint qs_b = u8_(w, b + 2u + 8u * ib + l);
+        uint aux = ld32(w, b + 6u + 8u * ib);
+        uint64_t g = IQ2XXS_GRID[qs_b];
         uint sg = ksign((aux >> (7u * l)) & 127u);
         d = d0 * (0.5 + float(aux >> 28u)) * 0.25;
+        lo = apply_signs(uint(g), sg & 15u);
+        hi = apply_signs(uint(g >> 32u), sg >> 4u);
+        return;
+    }
+    if (full && T == 17) {  // IQ2_XS: direct field loads + LDS grid
+        m = 0.0;
+        uint ib = sub >> 2u, l = sub & 3u;
+        float d0 = ldh(w, b);
+        uint k = ld16(w, b + 2u + 2u * sub);
+        uint sc = u8_(w, b + 66u + ib);
+        uint64_t g = IQ2XS_GRID[k & 511u];
+        uint sg = ksign(k >> 9);
+        d = d0 * (0.5 + float(l < 2u ? sc & 15u : sc >> 4u)) * 0.25;
+        lo = apply_signs(uint(g), sg & 15u);
+        hi = apply_signs(uint(g >> 32u), sg >> 4u);
+        return;
+    }
+    if (full && T == 22) {  // IQ2_S: direct field loads + LDS grid
+        m = 0.0;
+        uint ib = sub >> 2u, l = sub & 3u;
+        float d0 = ldh(w, b);
+        uint sc = u8_(w, b + 74u + ib);
+        uint qs = u8_(w, b + 2u + 4u * ib + l);
+        uint hb = u8_(w, b + 66u + ib);
+        uint sg = u8_(w, b + 34u + 4u * ib + l);
+        uint64_t g = IQ2S_GRID[qs | ((hb << (8u - 2u * l)) & 0x300u)];
+        d = d0 * (0.5 + float(l < 2u ? sc & 15u : sc >> 4u)) * 0.25;
         lo = apply_signs(uint(g), sg & 15u);
         hi = apply_signs(uint(g >> 32u), sg >> 4u);
         return;
@@ -543,21 +544,16 @@ void qw_sb(U8 w, uint b, uint sub, bool full, out uint lo, out uint hi, out floa
         hi = vsub4(((l.y >> ns) & 0x0F0F0F0Fu) | ((h.y >> hs) & 0x03030303u) << 4, 0x20202020u);
         return;
     }
-    if (full && T == 18) {  // IQ3_XXS (98 bytes = 25 uint32 words from 4-aligned base): 1 coalesced U32 load per lane + LDS grid
+    if (full && T == 18) {  // IQ3_XXS (98 B): direct field loads + LDS grid
         m = 0.0;
-        uint64_t addr = uint64_t(w) + b, base4 = addr & ~3ul;
-        uint align_sh = uint(addr & 2ul) * 8u;
-        uint raw = U32(base4).v[min(sub, 24u)];
-        uint next_raw = shfl32(raw, min(sub + 1u, 24u));
-        float d0 = h2f((shfl32(raw, 0u) >> align_sh) & 0xFFFFu);
-        uint w32 = align_sh == 0u ? ((raw >> 16) | (next_raw << 16)) : next_raw;
-        uint ib = sub >> 2, l = sub & 3u;
-        uint qq = (shfl32(w32, sub >> 1) >> ((sub & 1u) * 16u)) & 0xFFFFu;
-        uint aux = shfl32(w32, 16u + ib);
+        uint ib = sub >> 2u, l = sub & 3u;
+        float d0 = ldh(w, b);
+        uint qq = ld16(w, b + 2u + 2u * sub);
+        uint aux = ld32(w, b + 66u + 4u * ib);
         d = d0 * (0.5 + float(aux >> 28)) * 0.5;
         uint sg = ksign((aux >> (7u * l)) & 127u);
         uint g0 = IQ3XXS_GRID[qq & 255u], g1 = IQ3XXS_GRID[qq >> 8];
-        lo = apply_signs(g0, sg & 15u); hi = apply_signs(g1, sg >> 4);
+        lo = apply_signs(g0, sg & 15u); hi = apply_signs(g1, sg >> 4u);
         return;
     }
     qw(w, b, sub, lo, hi, d, m);

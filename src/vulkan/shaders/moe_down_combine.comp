@@ -19,7 +19,9 @@ layout(push_constant) uniform P { U8 w; I32 slots; U32 xq; uint64_t stride; F32 
 void sb_step(U8 w, F32 xd, uint row, uint lane, uint t, uint s, inout precise float acc) {
     uint lo, hi; float d, m;
     qw_sb(w, (row * p.nsb + s) * SBB, lane, true, lo, hi, d, m);
-    uint o = (t * p.nsb + s) * 64 + lane * 2, a = p.xq.v[o], c = p.xq.v[o + 1];
+    uint o = (t * p.nsb + s) * 64 + lane * 2;
+    uvec2 xv = U32x2(uint64_t(p.xq) + uint64_t(o) * 4ul).v[0];
+    uint a = xv.x, c = xv.y;
     int dot = dotPacked4x8EXT(int(lo), int(a)) + dotPacked4x8EXT(int(hi), int(c));
     int sx = dotPacked4x8EXT(0x01010101, int(a)) + dotPacked4x8EXT(0x01010101, int(c));
     float dx = xd.v[(t * p.nsb + s) * 8 + (lane >> 2)];
@@ -31,7 +33,9 @@ void sb_step2(U8 w, F32 xd, uint row0, uint row1, uint lane, uint t, uint s, ino
     uint lo0, hi0, lo1, hi1; float d0, m0, d1, m1;
     qw_sb(w, (row0 * p.nsb + s) * SBB, lane, true, lo0, hi0, d0, m0);
     qw_sb(w, (row1 * p.nsb + s) * SBB, lane, true, lo1, hi1, d1, m1);
-    uint o = (t * p.nsb + s) * 64 + lane * 2, a = p.xq.v[o], c = p.xq.v[o + 1];
+    uint o = (t * p.nsb + s) * 64 + lane * 2;
+    uvec2 xv = U32x2(uint64_t(p.xq) + uint64_t(o) * 4ul).v[0];
+    uint a = xv.x, c = xv.y;
     float dx = xd.v[(t * p.nsb + s) * 8 + (lane >> 2)];
     int dot0 = dotPacked4x8EXT(int(lo0), int(a)) + dotPacked4x8EXT(int(hi0), int(c));
     int dot1 = dotPacked4x8EXT(int(lo1), int(a)) + dotPacked4x8EXT(int(hi1), int(c));
@@ -60,7 +64,7 @@ void sb_step2_pre(U8 w, uint row0, uint row1, uint lane, uint s, uint a, uint c,
 #include "mb_wait.glsl"
 const uint RPW = 8;  // rows per workgroup (rpw) at most
 shared float part[32 * RPW];
-shared bool miss, ok;
+shared bool ok;
 void main() {
     load_tables();
     uint tk = gl_WorkGroupID.y, k = p.k, lane = LANE, n = p.rows;
@@ -81,8 +85,9 @@ void main() {
         U8 w = U8(wbase);
         if (p.nsb == 2u) {
             uint o0 = t * 2u * 64u + lane * 2u, o1 = o0 + 64u;
-            uint a0 = p.xq.v[o0], c0 = p.xq.v[o0 + 1u];
-            uint a1 = p.xq.v[o1], c1 = p.xq.v[o1 + 1u];
+            uvec2 xv0 = U32x2(uint64_t(p.xq) + uint64_t(o0) * 4ul).v[0];
+            uvec2 xv1 = U32x2(uint64_t(p.xq) + uint64_t(o1) * 4ul).v[0];
+            uint a0 = xv0.x, c0 = xv0.y, a1 = xv1.x, c1 = xv1.y;
             float dx0 = xd.v[(t * 2u) * 8u + (lane >> 2u)];
             float dx1 = xd.v[(t * 2u + 1u) * 8u + (lane >> 2u)];
             int sx0 = MIN ? (dotPacked4x8EXT(0x01010101, int(a0)) + dotPacked4x8EXT(0x01010101, int(c0))) : 0;
@@ -122,16 +127,15 @@ void main() {
             if (lane == 0) part[j * RPW + i] = acc;
         }
     }
-    if (gl_LocalInvocationID.x == 0) {
-        // As moe_combine: all tokens wait if any missed, so all of x is written or none.
-        bool m = false, any = false;
-        if (uint64_t(p.mb) != 0) for (uint j = 0; j < gl_NumWorkGroups.y * k; j++) if (p.slots.v[j] < 0) { any = true; m = m || j / k == tk; }
-        ok = !any || mb_wait(p.mb, uint(p.step.v[1]), p.err);
-        miss = m;
+    // As moe_combine: all tokens wait if any missed, so all of x is written or none.
+    bool any = false, miss = false;
+    if (uint64_t(p.mb) != 0) for (uint j = 0; j < gl_NumWorkGroups.y * k; j++) {
+        if (p.slots.v[j] < 0) { any = true; miss = miss || uint(j / k) == tk; }
     }
-    // As moe_route's release: barrier() orders only shared memory, so the other invocations need the waiter's
-    // device-scope acquire to read the CPU result (#346: a wave64 GPU read stale words past the first wave).
-    controlBarrier(gl_ScopeWorkgroup, gl_ScopeDevice, gl_StorageSemanticsBuffer | gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+    if (gl_LocalInvocationID.x == 0) ok = !any || mb_wait(p.mb, uint(p.step.v[1]), p.err);
+    // Device-scope acquire only when a mailbox result is read; all-hit layers just need the shared-memory barrier.
+    if (any) controlBarrier(gl_ScopeWorkgroup, gl_ScopeDevice, gl_StorageSemanticsBuffer | gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+    else barrier();
     uint i = gl_LocalInvocationID.x, r = r0 + i;
     if (i >= rpw || r >= n || !ok) return;
     precise float y = 0.0;

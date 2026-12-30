@@ -1241,25 +1241,32 @@ impl<'a> Model<'a> {
         rows
     }
 
+    /// Read independent n-gram rows concurrently: each row is a cold page in the mapped table,
+    /// and a single-token decode step reads dozens of them.
+    fn ple_read_par(&self, rows: &[u64], out: &mut [f32], group: usize) {
+        use rayon::prelude::*;
+        let d = self.cfg.n_embd_ple;
+        out.par_chunks_mut(group * d).zip(rows.par_chunks(group)).for_each(|(o, rs)| self.ple_read(rs, o));
+    }
+
     /// The PLE input of `token`: its 16 table rows, head after head (empty for models without PLE).
     pub fn ple_embed(&self, prev: &mut [i64; 2], token: u32) -> Vec<f32> {
         let rows = self.ple_rows(prev, token);
         if rows.is_empty() { return Vec::new() }
         let mut emb = vec![0f32; self.cfg.n_embd];
-        self.ple_read(&rows, &mut emb);
+        self.ple_read_par(&rows, &mut emb, 1);
         emb
     }
 
-    /// Hash in sequence order, then read independent n-gram rows concurrently. Even a short
-    /// verification block can touch dozens of unrelated pages in the mapped table.
+    /// Hash in sequence order, then read independent n-gram rows concurrently. Even a single
+    /// decode token or a short verification block touches dozens of unrelated pages in the mapped table.
     pub(crate) fn ple_batch(&self, prev: &mut [i64; 2], tokens: &[u32]) -> Vec<f32> {
-        use rayon::prelude::*;
-        if let [t] = tokens { return self.ple_embed(prev, *t); }
         let rows: Vec<u64> = tokens.iter().flat_map(|&t| self.ple_rows(prev, t)).collect();
+        if rows.is_empty() { return Vec::new() }
         let d = self.cfg.n_embd_ple;
         let mut pe = vec![0f32; rows.len() * d];
-        let group = if tokens.len() <= 8 { 4 } else { self.cfg.n_embd / d };
-        pe.par_chunks_mut(group * d).zip(rows.par_chunks(group)).for_each(|(o, rs)| self.ple_read(rs, o));
+        let group = if tokens.len() == 1 { 1 } else if tokens.len() <= 8 { 4 } else { self.cfg.n_embd / d };
+        self.ple_read_par(&rows, &mut pe, group);
         pe
     }
 
