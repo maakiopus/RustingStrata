@@ -19,7 +19,7 @@ const uint GB = G % 8 == 0 ? 8 : G % 4 == 0 ? 4 : G % 2 == 0 ? 2 : 1;
 layout(push_constant) uniform P { F32 q; U32 kc; U32 vc; F32 qg; F32 o; I32 step; I32 sel; uint sst; uint nh; uint nkv; float scale; } p;
 layout(buffer_reference, std430, buffer_reference_align = 16) buffer UV4 { uvec4 v[]; };
 shared float sq[(G > NW ? G : NW) * HD];  // G * HD query values, then NW * HD subgroup partials
-shared float ss[G * C], sc[G], sm[G], sl[G];  // chunk scores then weights; rescale, running max and sum per head
+shared float ss[2u * G * C], sc[2u * G], sm[G], sl[G];  // double-buffered chunk scores/weights; running max/sum per head
 
 float hraw(uint r, uint d) { return unpackHalf2x16(r)[d & 1]; }
 
@@ -47,7 +47,15 @@ void main() {
     bool sp = cnt >= 0;
     uint n = sp ? uint(cnt) : uint(p.step.v[0]) + t + 1;
 #define cell(i) (sp ? uint(p.sel.v[so + 1 + (i)]) : (i))
-    for (uint i = tid; i < G * HD; i += 256) sq[i] = p.q.v[(t * p.nh + h0) * HD + i];
+    if (TQ_K) {
+        for (uint i = tid; i < G * HD; i += 256) sq[i] = p.q.v[(t * p.nh + h0) * HD + i];
+    } else {
+        // Conflict-free query layout: lane l reads sq[((h * PER + d) * 32) + l] (bank l) in the dot loop.
+        for (uint i = tid; i < G * HD; i += 256) {
+            uint h = i / HD, rem = i - h * HD, l = rem / PER, d = rem - l * PER;
+            sq[(h * PER + d) * 32u + l] = p.q.v[(t * p.nh + h0 + h) * HD + rem];
+        }
+    }
     if (tid < G) { sm[tid] = ninf; sl[tid] = 0.0; }
     precise float acc[G * PER];
     [[unroll]] for (uint i = 0; i < G * PER; i++) acc[i] = 0.0;
@@ -63,10 +71,14 @@ void main() {
         barrier();
     }
     for (uint c0 = 0; c0 < n; c0 += C) {
+        uint buf = (c0 / C) & 1u;
         float kf[J][PER];
+        uint vr[J][PER / 2];
         [[unroll]] for (uint j = 0; j < J; j++) {
             uint tt = c0 + w * J + j, kr[PER / 2];
-            ldrow(p.kc, ((cell(min(tt, n - 1)) * p.nkv + kvh) * HD + lane * PER) / 2, tt < n, true, kr);
+            uint row = ((cell(min(tt, n - 1)) * p.nkv + kvh) * HD + lane * PER) / 2;
+            ldrow(p.kc, row, tt < n, true, kr);
+            ldrow(p.vc, row, tt < n, false, vr[j]);
             [[unroll]] for (uint d = 0; d < PER; d++) kf[j][d] = hraw(kr[d / 2], d);
         }
         [[unroll]] for (uint hb = 0; hb < G; hb += GB) {
@@ -74,7 +86,10 @@ void main() {
             [[unroll]] for (uint j = 0; j < J; j++)
                 [[unroll]] for (uint i = 0; i < GB; i++) {
                     precise float s = 0.0;
-                    [[unroll]] for (uint d = 0; d < PER; d++) s = fma(sq[(hb + i) * HD + lane * PER + d], kf[j][d], s);
+                    [[unroll]] for (uint d = 0; d < PER; d++) {
+                        float qv = TQ_K ? sq[(hb + i) * HD + lane * PER + d] : sq[((hb + i) * PER + d) * 32u + lane];
+                        s = fma(qv, kf[j][d], s);
+                    }
                     s_part[j * GB + i] = s;
                 }
             {   // warp_sum_scatter<J * GB> (attn_decode.comp): lane l ends with the sum of s_part[l / (32 / (J * GB))]
@@ -89,34 +104,32 @@ void main() {
                 float s = s_part[0];
                 [[unroll]] for (uint o = 16 / N; o >= 1; o /= 2) s += subgroupShuffleXor(s, o);
                 uint k = lane / L, j = k / GB;
-                if (lane % L == 0) ss[(hb + k % GB) * C + w * J + j] = c0 + w * J + j < n ? s * p.scale : ninf;
+                if (lane % L == 0) ss[(buf * G + hb + k % GB) * C + w * J + j] = c0 + w * J + j < n ? s * p.scale : ninf;
             }
         }
         barrier();
         // Online softmax: subgroup w owns heads w, w + NW, ...; the chunk holds at least one cell, so mn is finite.
         for (uint i = w; i < G; i += NW) {
-            float s = ss[i * C + lane], m = sm[i], mn = max(m, warp_max(s)), e = expf_(s - mn), cs = m == ninf ? 0.0 : expf_(m - mn);
-            ss[i * C + lane] = e;
+            float s = ss[(buf * G + i) * C + lane], m = sm[i], mn = max(m, warp_max(s)), e = expf_(s - mn), cs = m == ninf ? 0.0 : expf_(m - mn);
+            ss[(buf * G + i) * C + lane] = e;
             float l = fma(sl[i], cs, warp_sum(e));
-            if (lane == 0) { sm[i] = mn; sl[i] = l; sc[i] = cs; }
+            if (lane == 0) { sm[i] = mn; sl[i] = l; sc[buf * G + i] = cs; }
         }
         barrier();
         [[unroll]] for (uint i = 0; i < G; i++) {
-            float cs = sc[i];
+            float cs = sc[buf * G + i];
             [[unroll]] for (uint d = 0; d < PER; d++) acc[i * PER + d] *= cs;
         }
         [[unroll]] for (uint j = 0; j < J; j++) {
-            uint tt = c0 + w * J + j, vr[PER / 2];
-            ldrow(p.vc, ((cell(min(tt, n - 1)) * p.nkv + kvh) * HD + lane * PER) / 2, tt < n, false, vr);
             float vf[PER];
-            [[unroll]] for (uint d = 0; d < PER; d++) vf[d] = hraw(vr[d / 2], d);
+            [[unroll]] for (uint d = 0; d < PER; d++) vf[d] = hraw(vr[j][d / 2], d);
             [[unroll]] for (uint i = 0; i < G; i++) {
-                float e = ss[i * C + w * J + j];  // 0 past n (its score was -inf)
+                float e = ss[(buf * G + i) * C + w * J + j];  // 0 past n (its score was -inf)
                 [[unroll]] for (uint d = 0; d < PER; d++) acc[i * PER + d] = fma(e, vf[d], acc[i * PER + d]);
             }
         }
-        barrier();
     }
+    barrier();
     // Epilogue: sum the eight subgroups' partials per head (the queries are no longer needed: the loop ends on a
     // barrier), divide by the softmax sum (0 for an empty row, as attn_prefill_gather_t) and apply the gate.
     [[unroll]] for (uint i = 0; i < G; i++) {
