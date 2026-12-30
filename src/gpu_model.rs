@@ -96,6 +96,7 @@ use std::time::Duration;
 
 /// Hits and misses of one layer's routing read from the mailbox (a slot < 0 is an expert on the CPU). R1 prints
 /// their sum per run; `record` and the hit rate use the same numbers.
+#[allow(dead_code)]
 fn tally(routing: &[(i32, f32, i32)]) -> (usize, usize) {
     let misses = routing.iter().filter(|x| x.2 < 0).count();
     (routing.len() - misses, misses)
@@ -1020,6 +1021,9 @@ pub struct GpuModel<'a> {
     amax: Buf,
     ids: Buf,
     slots: Buf,
+    /// Host-mapped copy of the per-layer `ids` and `slots` history, filled by the GPU at the end of a forward.
+    route_host: Option<(Buf, usize)>,
+    route_hist_words: usize,
     /// [position, CPU worker seq] for the current token, read by kernels so the graph can replay.
     step_buf: Buf,
     /// One [position, 0] pair for a PLE slice of a prefill chunk (`STRATA_PLE_TILE`).
@@ -1097,6 +1101,8 @@ pub struct GpuModel<'a> {
     pub adapt_every: usize,
     /// Experts one `adapt` may swap per pool (default 64; `STRATA_ADAPT_SWAPS`).
     pub adapt_swaps: usize,
+    /// Cumulative misses at the last adapt: with no new miss there is no colder resident to promote.
+    adapt_misses: usize,
     /// Serve policy: a prefill may move only a few experts and leaves decode's routing counts as they were, so each
     /// turn starts with the last reply's hot set (`ExpertCache::settle`; `STRATA_RESET_COUNTS`; `serve` turns it on).
     pub keep_decode_set: bool,
@@ -2313,9 +2319,13 @@ impl<'a> GpuModel<'a> {
             gpu.put(&perm, &b, 0)?;
             bufs.insert("hperm", b);
         }
-        let (x, logits, ids) = (gpu.zeros::<f32>(TMAX * hcn * c.n_embd)?, gpu.zeros::<f32>(TMAX * c.n_vocab)?, gpu.zeros::<i32>(TMAX * ke)?);
+        // Per-layer routing history: `moe_route` writes each layer's ids and slots at `il * TMAX * ke` so the host
+        // can read a whole token's routes back from VRAM in one copy instead of 40 uncached BAR reads.
+        let route_hist = (c.n_layer + 1) * TMAX * ke;
+        let (x, logits, ids) = (gpu.zeros::<f32>(TMAX * hcn * c.n_embd)?, gpu.zeros::<f32>(TMAX * c.n_vocab)?, gpu.zeros::<i32>(route_hist)?);
         let amax = gpu.zeros::<i32>(TMAX)?;
-        let (slots, step_buf) = (gpu.zeros::<i32>(TMAX * ke)?, gpu.zeros::<i32>(2 * TMAX)?);
+        let (slots, step_buf) = (gpu.zeros::<i32>(route_hist)?, gpu.zeros::<i32>(2 * TMAX)?);
+        let route_host = gpu.alloc_host_mapped(2 * route_hist * 4).ok().flatten().map(|(b, p)| (b, p as usize));
         let ple_step = gpu.zeros::<i32>(2)?;
         let rope_buf = gpu.zeros::<i32>(2 * TMAX)?;
         let gpu_mrope = gpu.zeros::<i32>(8)?;
@@ -2801,8 +2811,8 @@ impl<'a> GpuModel<'a> {
                 if prefetch { ", next-layer L2 prefetch on (STRATA_MOE_PREFETCH)" } else { "" });
         }
         let mtp = mtp_head;
-        let adapt_every = std::env::var("STRATA_ADAPT_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or(8);
-        let adapt_swaps = std::env::var("STRATA_ADAPT_SWAPS").ok().and_then(|v| v.parse().ok()).unwrap_or(64);
+        let adapt_every = std::env::var("STRATA_ADAPT_EVERY").ok().and_then(|v| v.parse().ok()).unwrap_or(16);
+        let adapt_swaps = std::env::var("STRATA_ADAPT_SWAPS").ok().and_then(|v| v.parse().ok()).unwrap_or(8);
         let keep_decode_set = std::env::var_os("STRATA_RESET_COUNTS").is_some();
         let pf_auto = pf.is_some().then_some(PfAuto { min: pf_min, max: pf_max }).filter(|_| auto.is_some() && pf_arena.is_some());
         let _ = &mut ext_draft;
@@ -2843,7 +2853,7 @@ impl<'a> GpuModel<'a> {
             }
         }
         let short = if dense_stream.is_some() && chunk > 0 { 2 } else { 32 };
-        Ok(GpuModel { m, _expert_reg: expert_reg, _held: held, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, step_buf, ple_step, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, last_head: None, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, checkpoints: vec![], parked: vec![], owner: 0, saved_owner: 0, saved_cvec: false, #[cfg(feature = "cvec")] slot_cvec: false, #[cfg(feature = "cvec")] cvec: None, cache_ram: 0, ck_max: CK_DEFAULT, ck_step: CK_STEP, ck_next: 0, slot_used: vec![0; ns], use_tick: 1, cache, adapt_every, adapt_swaps, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, dense_pf, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, handoff_route_scratch: Default::default(), handoff_cpu_y: Default::default(), resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, output_lora, output_lora_zero, output_lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short, pf, pf_auto, pf_arena, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, rpc: Vec::new(), vram_margin,
+        Ok(GpuModel { m, _expert_reg: expert_reg, _held: held, gpu, layers, output_norm, output_hc, output, ple_ring, qsa, ple_prev: [-1, -1], saved_ple_prev: [-1, -1], ple_undo: ([-1, -1], vec![]), bufs, x, worker, logits, amax, ids, slots, route_host, route_hist_words: route_hist, step_buf, ple_step, rope_buf, rope_offset: 0, hada, mrope: false, mrope_buf: gpu_mrope, pf_mrope: None, pf_mrope_buf: None, ctx, pos: 0, last_head: None, saved, saved_pos: 0, saved_ids: vec![], reply_base: vec![], reply_mark: 0, reply_kept: false, checkpoints: vec![], parked: vec![], owner: 0, saved_owner: 0, saved_cvec: false, #[cfg(feature = "cvec")] slot_cvec: false, #[cfg(feature = "cvec")] cvec: None, cache_ram: 0, ck_max: CK_DEFAULT, ck_step: CK_STEP, ck_next: 0, slot_used: vec![0; ns], use_tick: 1, cache, adapt_every, adapt_swaps, adapt_misses: 0, keep_decode_set, hits: 0, misses: 0, tokens: 0, mailbox_writes: Default::default(), mailbox_reads: Default::default(), pids, dense_pf, host_exp, hc_defer: Default::default(), hc_pend: Default::default(), hc_cnt, cpu_time: Duration::ZERO, handoff_route_scratch: Default::default(), handoff_cpu_y: Default::default(), resumed: Default::default(), lora_applied: Default::default(), lora_down, lora_tmp, output_lora, output_lora_zero, output_lora_tmp, lora_host, lora_host_deltas: lora_host || std::env::var_os("STRATA_LORA_HOST").is_some(), drafts: (0, 0), split_time: Default::default(), k, nsnap, short, pf, pf_auto, pf_arena, prompt_cache_path: None, bt, mtp, dflash, ext_draft, ext_draft_pend: Vec::new(), drafts_off: None, mhc_ones, graph_tag: 0, ngram: None, first: range.start, next: None, rpc: Vec::new(), vram_margin,
                       cur: 0, seqs, kv_cap: if grow { vec![kv0; ns] } else { vec![] }, kv0,
                       kv_win: if grow { vec![0; ns] } else { vec![] }, kv_drop: if grow { vec![0; ns] } else { vec![] },
                       kv_window_on: std::env::var_os("STRATA_KV_WINDOW").is_some_and(|v| v != "0"), rows: vec![], row_keys: HashMap::new(), row_tokens: 0, cpu_frac: 0.5, cpu_unsampled: 0, kv_stage, pinned_host, hand: Vec::new(), stream: dense_stream, ledger, host_kv_bytes: kv_mapped_host, paged_kv_pinned_bytes, kvrt, ptables, kv_pl,
@@ -5506,7 +5516,11 @@ impl<'a> GpuModel<'a> {
         }
         flush()?;
         // A part without the head (one before another part, or an `rpc-worker`'s) leaves its rows in `x`.
-        if self.output.is_none() { return if res != 0 { g.add(x, res, nt * ne) } else { Ok(()) }; }
+        if self.output.is_none() {
+            let r = if res != 0 { g.add(x, res, nt * ne) } else { Ok(()) };
+            self.copy_route_history(&**g)?;
+            return r;
+        }
         let out_w = self.output.as_ref().unwrap();
         // A dense rotated file's head reads the rotated h ("hr", quantized into "hq").
         let dense = self.hada.as_ref().zip(c.hadamard.as_ref()).filter(|(_, r)| r.dense);
@@ -5542,7 +5556,8 @@ impl<'a> GpuModel<'a> {
         } else {
             g.gemvq(out_w, h_in, ne, if out_use_xq { p("hq") } else { 0 }, self.logits.addr(), c.n_vocab, nt)?;
         }
-        self.add_output_lora(h_in, nt, self.logits.addr())
+        self.add_output_lora(h_in, nt, self.logits.addr())?;
+        self.copy_route_history(&**g)
     }
 
     /// Add runtime `output.weight` LoRA deltas (`mult * B (A h)`) onto `logits` (`nt` rows of `n_vocab`).
@@ -6671,14 +6686,26 @@ impl<'a> GpuModel<'a> {
         if fast {
             self.hits += c.n_expert_used;  // the last row's: the rows before it stop at their K and V (`mtp_forward`)
         } else if let (Some(cache), Some(w)) = (self.cache.as_mut(), h.worker.as_ref()) {
-            // One mailbox read per layer, as in `after_experts` (each is a bulk copy of the routing words).
-            let r = w.routing(c.n_layer);
+            let k = c.n_expert_used;
+            let stride = TMAX * k;
+            let total = (c.n_layer + 1) * stride;
+            let base = c.n_layer * stride;
+            let (r_ids, r_slots) = if let Some((_, ptr)) = &self.route_host {
+                let host = unsafe { std::slice::from_raw_parts(*ptr as *const i32, 2 * total) };
+                (host[base..base + k].to_vec(), host[total + base..total + base + k].to_vec())
+            } else if self.gpu.name() == "vulkan" {
+                (self.gpu.get::<i32>(&self.ids, base, k)?, self.gpu.get::<i32>(&self.slots, base, k)?)
+            } else {
+                let r = w.routing(c.n_layer);
+                (r.iter().map(|x| x.0).collect(), r.iter().map(|x| x.2).collect())
+            };
             self.mailbox_reads.set(self.mailbox_reads.get() + 1);
-            let (hits, misses) = tally(&r);
+            let (mut hits, mut misses) = (0usize, 0usize);
+            for &s in &r_slots { if s < 0 { misses += 1; } else { hits += 1; } }
             self.hits += hits;
             self.misses += misses;
             debug_assert!(misses == 0 || !cache.fully_resident(), "a missed expert in a fully resident cache");
-            cache.record(c.n_layer, &r.iter().map(|x| x.0).collect::<Vec<_>>());
+            cache.record(c.n_layer, &r_ids);
         }
         Ok(d)
     }
@@ -6826,6 +6853,7 @@ impl<'a> GpuModel<'a> {
                 g.argmax_rows(self.logits.addr(), c.n_vocab, 1, self.amax.addr())?;
             }
         }
+        self.copy_route_history(&**g)?;
         Ok(())
     }
 
@@ -7312,13 +7340,14 @@ impl<'a> GpuModel<'a> {
                 Ffn::Moe { router, shared, bias } => {
                     let k = c.n_expert_used;
                     let kt = nt * k;
-                    let ids = self.ids.addr();
+                    let hist = (4 * il * TMAX * k) as u64;
+                    let ids = self.ids.addr() + hist;
                     let cache = self.cache.as_ref().unwrap();
                     anyhow::ensure!(!cache.poisoned(), "expert cache is poisoned; cannot run MoE forward");
                     let lx = cache.layer(il).unwrap();
                     let [mg, mu, md] = lx.mats;
                     let [(wg, sg), (wu, su), (wd, sd)] = cache.mat_addrs(lx);
-                    let slots = self.slots.addr();
+                    let slots = self.slots.addr() + hist;
                     let (mut sq, mut dq) = (0, 0);
                     let w = worker.unwrap();
                     // Fully resident layer (and the backend takes a null mailbox): no CPU part, so `mb = 0` makes the
@@ -7566,8 +7595,9 @@ impl<'a> GpuModel<'a> {
         }
         if adapters.is_empty() { return Ok(()); }
         let kt = nt * k;
-        let slots = self.gpu.get::<i32>(&self.slots, 0, kt)?;
-        let ids = self.gpu.get::<i32>(&self.ids, 0, kt)?;
+        let base = il * TMAX * k;
+        let slots = self.gpu.get::<i32>(&self.slots, base, kt)?;
+        let ids = self.gpu.get::<i32>(&self.ids, base, kt)?;
         let wts = self.gpu.get::<f32>(&self.bufs["wts"], 0, kt)?;
         // activation: float (ge, post-swiglu) for float weights; dequantized ffq (Q8) for quantized
         let mut acts = vec![0f32; kt * ff];
@@ -7636,6 +7666,14 @@ impl<'a> GpuModel<'a> {
         Ok(())
     }
 
+    /// Copy this part's per-layer routing history into host-mapped memory (recorded as a device copy in a graph).
+    fn copy_route_history(&self, g: &dyn Backend) -> anyhow::Result<()> {
+        let Some((buf, _)) = &self.route_host else { return Ok(()) };
+        let bytes = self.route_hist_words * 4;
+        g.dtod(&self.ids, 0, buf, 0, bytes)?;
+        g.dtod(&self.slots, 0, buf, bytes, bytes)
+    }
+
     fn after_forward(&mut self, nt: usize) -> anyhow::Result<()> {
         self.pos += nt;
         if let Some(df) = self.dflash.as_mut() {
@@ -7657,24 +7695,49 @@ impl<'a> GpuModel<'a> {
         self.tokens += nt;
         let fast = self.expert_fast_path();
         let k = self.m.cfg.n_expert_used;
+        let total = (self.m.cfg.n_layer + 1) * TMAX * k;
+        let vulkan = self.gpu.name() == "vulkan";
+        let have_hist = !fast && self.cache.is_some() && (self.route_host.is_some() || vulkan);
+        let (hist_ids, hist_slots) = if have_hist {
+            if let Some((_, ptr)) = &self.route_host {
+                let host = unsafe { std::slice::from_raw_parts(*ptr as *const i32, 2 * total) };
+                (host[..total].to_vec(), host[total..].to_vec())
+            } else {
+                (self.gpu.get::<i32>(&self.ids, 0, total)?, self.gpu.get::<i32>(&self.slots, 0, total)?)
+            }
+        } else {
+            (Vec::new(), Vec::new())
+        };
         if let (Some(cache), Some(w)) = (self.cache.as_mut(), self.worker.as_ref()) {
+            let stride = TMAX * k;
+            let kt = k * nt;
             let (mut route, mut ids) = (Vec::new(), Vec::new());
             for il in self.first..self.first + self.layers.len() {
                 if cache.layer(il).is_none() { continue; }
                 // Fast path: every routed expert of the layer is resident by construction, so each token reads k
-                // hits and the mailbox is not touched. Reading it back to learn that would cost what R2 removes.
+                // hits and no route history is touched. Reading it back would cost what R2 removes.
                 if fast || (cache.layer_fully_resident(il) && self.gpu.moe_mailbox_optional()) {
                     self.hits += k * nt;
                     continue;
                 }
-                let kt = w.routing_into(il, &mut route);
                 self.mailbox_reads.set(self.mailbox_reads.get() + 1);
                 let (mut hits, mut misses) = (0usize, 0usize);
                 ids.clear();
-                ids.reserve(kt);
-                for j in 0..kt {
-                    ids.push(route[j] as i32);
-                    if (route[2 * kt + j] as i32) < 0 { misses += 1; } else { hits += 1; }
+                if have_hist {
+                    let base = il * stride;
+                    if hist_ids.len() < base + kt || hist_slots.len() < base + kt {
+                        anyhow::bail!("route history too short for layer {il}");
+                    }
+                    ids.extend_from_slice(&hist_ids[base..base + kt]);
+                    for &s in &hist_slots[base..base + kt] {
+                        if s < 0 { misses += 1; } else { hits += 1; }
+                    }
+                } else {
+                    let n = w.routing_into(il, &mut route);
+                    ids.extend(route[..n].iter().map(|&x| x as i32));
+                    for j in 0..n {
+                        if (route[2 * n + j] as i32) < 0 { misses += 1; } else { hits += 1; }
+                    }
                 }
                 self.hits += hits;
                 self.misses += misses;
@@ -7682,9 +7745,14 @@ impl<'a> GpuModel<'a> {
                 cache.record(il, &ids);
             }
             self.cpu_time = w.busy();
-            // No swap can be beneficial with no miss: `adapt` would only scan all 10240 entries (R2).
+            // No swap can be beneficial with no new miss: `adapt` would only scan all 10240 entries (R2).
             if !fast && self.adapt_every > 0 && (count - nt) / self.adapt_every < count / self.adapt_every {
-                finish_cache_update(&*self.gpu, cache.adapt(self.m, &*self.gpu, self.adapt_swaps))?;
+                if self.misses > self.adapt_misses {
+                    self.adapt_misses = self.misses;
+                    finish_cache_update(&*self.gpu, cache.adapt(self.m, &*self.gpu, self.adapt_swaps))?;
+                } else {
+                    cache.decay();
+                }
             }
         }
         Ok(())

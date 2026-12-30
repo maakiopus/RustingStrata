@@ -22,7 +22,6 @@ void route_store(uint t, uint lane, int id, float w, uint kt, bool mbx) {
         uint o = t * p.k + lane;
         int s = p.table.v[id];
         p.ids.v[o] = id; p.wts.v[o] = w; p.slots.v[o] = s; p.wh.v[o] = s >= 0 ? w : 0.0;
-        if (mbx) { p.mb.v[32 + o] = uint(id); p.mb.v[32 + kt + o] = floatBitsToUint(w); p.mb.v[32 + 2 * kt + o] = uint(s); }
         if (s < 0 && mbx) miss = true;
     }
 }
@@ -54,16 +53,24 @@ void main() {
         topk(p.p, t * p.n, p.n, p.k, p.extra_scale, lane, id, w, p.sigmoid);
         route_store(t, lane, id, w, kt, mbx);
     }
+    if (mbx) memoryBarrierBuffer();
     barrier();
     if (!mbx) return;
-    if (miss) for (uint i = gl_LocalInvocationID.x; i < p.nh * p.T; i += 256) p.mb.v[p.h_off + i] = floatBitsToUint(p.h.v[i]);
-    if (gl_LocalInvocationID.x == 0) { p.mb.v[1] = p.T; p.mb.v[8] = 0; }  // word 8: the combine's verdict (mb_wait)
-    // On a miss, every invocation's mailbox writes must happen before the release below; a hit layer only raises
-    // the skip flag (the host reads routing after the kernel completes).
-    if (miss) controlBarrier(gl_ScopeWorkgroup, gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsAcquireRelease | gl_SemanticsMakeAvailable);
+    if (miss) {
+        // Only a missed layer needs its routing in the host mailbox; a hit layer raises the skip flag alone.
+        for (uint i = gl_LocalInvocationID.x; i < kt; i += 256u) {
+            p.mb.v[32 + i] = uint(p.ids.v[i]);
+            p.mb.v[32 + kt + i] = floatBitsToUint(p.wts.v[i]);
+            p.mb.v[32 + 2u * kt + i] = uint(p.slots.v[i]);
+        }
+        for (uint i = gl_LocalInvocationID.x; i < p.nh * p.T; i += 256u) p.mb.v[p.h_off + i] = floatBitsToUint(p.h.v[i]);
+        if (gl_LocalInvocationID.x == 0) { p.mb.v[1] = p.T; p.mb.v[8] = 0; }  // word 8: the combine's verdict (mb_wait)
+        // On a miss, every invocation's mailbox writes must happen before the release below.
+        controlBarrier(gl_ScopeWorkgroup, gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsAcquireRelease | gl_SemanticsMakeAvailable);
+    }
     if (gl_LocalInvocationID.x == 0) {
         uint seq = uint(p.step.v[1]);
-        // No CPU pick in the layer: skip it instead of copying its routing and running a no-op expert pass.
+        // No CPU pick in the layer: skip it instead of running a no-op expert pass.
         if (miss) atomicStore(p.mb.v[0], seq, gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsRelease | gl_SemanticsMakeAvailable);
         else atomicStore(p.mb.v[2], seq, gl_ScopeDevice, gl_StorageSemanticsBuffer, gl_SemanticsRelease | gl_SemanticsMakeAvailable);
     }

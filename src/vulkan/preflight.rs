@@ -87,8 +87,11 @@ impl Vk {
             for flags in [[0u32, 0, 0], [1, 0, 0], [0, 1, 0], [0, 1, 1]] {
                 let _ = self.0.pipeline(&mut st, "rms_norm", &[&[self.0.llama][..], &flags].concat());
             }
-            for name in ["swiglu_q", "quant_xq", "hc_write_norm", "hc_mix_q"] {
+            for name in ["swiglu_q", "quant_xq", "hc_mix_q"] {
                 let _ = self.0.pipeline(&mut st, name, &[self.0.llama]);
+            }
+            for wg in [256u32, 512, 1024] {
+                let _ = self.0.pipeline(&mut st, "hc_write_norm", &[self.0.llama, wg]);
             }
             for nt in 1u32..=4 {
                 let _ = self.0.pipeline(&mut st, "hc_up_mix_q", &[self.0.llama, nt]);

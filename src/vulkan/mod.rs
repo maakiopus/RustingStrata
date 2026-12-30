@@ -1702,7 +1702,10 @@ impl Vk {
         let gq_min = if self.0.gqa1 { i32::MAX } else { gq_min };
         // On AMD (rcp_d), cap G * hd <= 1024 (acc[<=32] floats/thread): G=8 at hd=256 (acc[64] + s_part[32])
         // spills VGPRs on RDNA2 and runs 1.63-1.77x slower than G=4.
-        let g_max = if self.0.rcp_d { 1024 } else { 2048 };
+        static GMAX_ENV: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+        let g_max = if let Some(v) = *GMAX_ENV.get_or_init(|| std::env::var("STRATA_VK_ATTN_GMAX").ok().and_then(|v| v.parse().ok())) {
+            v
+        } else if self.0.rdna2 { 512 } else if self.0.rcp_d { 1024 } else { 2048 };
         let g = [8, 4, 2, 1].into_iter().find(|&g| (nh / nkv) % g == 0 && g * hd <= g_max).unwrap();
         let args: [&dyn Arg; 19] = [&q, &kc, &vc, &part, &step, &sel, &(sst as u32), &(nh as u32), &(nkv as u32), &scale, &gq_min, &pz, &(nt as u32), &(win as i32), &kvt, &pt, &rkk, &rvv, &(ps as u32)];
         // gq_min i32::MAX or 0 fixes the regime, so the dispatch that would exit at once is skipped.
@@ -2148,6 +2151,14 @@ fn down_split(rows: usize, cols: usize, k: usize) -> usize {
 }
 
 /// Specialization of the router top-k kernels (R, the elements per lane of 32 lanes, 16 by default, topk.glsl): 8 up to 256 experts.
+fn qsa_score_gx(nbs: usize) -> usize {
+    static ENV: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    if let Some(gx) = *ENV.get_or_init(|| std::env::var("STRATA_VK_QSA_GX").ok().and_then(|v| v.parse().ok())) {
+        return gx.max(1);
+    }
+    if nbs >= 16384 { 512 } else { 64 }
+}
+
 fn topk_spec(n: usize) -> &'static [u32] { if n <= 256 { &[0, 8] } else { &[] } }
 
 /// GPU span of a flush in timestamp ticks: from the first dispatch's start to the last one's end. 0 for a flush with no dispatches.
@@ -2752,7 +2763,7 @@ impl Backend for Vk {
     }
     fn gemvq(&self, w: &GpuTensor, x: u64, x_stride: usize, xq: u64, y: u64, y_stride: usize, nt: usize) -> anyhow::Result<()> {
         ensure!((1..=crate::cpu_worker::TMAX).contains(&nt), "gemvn: {nt} inputs (1 to {})", crate::cpu_worker::TMAX);
-        let (nc, mut spec) = (gemv_cols(self.0.llama, w.ty, w.cols)?, [&self.wspec(w.ty)[..], &[nt as u32]].concat());
+        let (nc, spec) = (gemv_cols(self.0.llama, w.ty, w.cols)?, [&self.wspec(w.ty)[..], &[nt as u32]].concat());
         if w.ty == GgmlType::MXFP8 && self.0.gfx11 && self.0.llama == 0 && crate::nemochonk::forward::fast() {
             // Keep the reordered sums on RDNA in fast mode. On NVIDIA they exceed the BF16 comparison tolerance.
             // Two rows a subgroup and 8 subgroups a workgroup; a few-row matrix (a latency-bound call) one row a
@@ -2764,9 +2775,8 @@ impl Backend for Vk {
         if w.ty.float_x() {
             // Rows per workgroup as CUDA gemv_cfg: 8 for tall matrices, else 1 (hc_attn_up 10240 x 320).
             let wpb = if w.rows >= 4096 { 8 } else { 1 };
-            spec.push(32 * wpb as u32);
-            // Every activation row must start at a 16-byte boundary. The default specialization uses scalar loads.
-            if x % 16 == 0 && x_stride % 4 == 0 { spec.push(1); }
+            let vecx = (x % 16 == 0 && x_stride % 4 == 0) as u32;
+            let spec = [&spec[..], &[32 * wpb as u32, vecx]].concat();
             return self.run("gemv_f", &spec, [w.rows.div_ceil(wpb), 1, 1], &[&w.ptr, &x, &y, &(x_stride as u32), &(y_stride as u32), &nc, &(w.rows as u32), &w.scale]);
         }
         let xq = if xq != 0 { xq } else {
@@ -2855,7 +2865,8 @@ impl Backend for Vk {
         if hc == 0 || nt == 0 { return Ok(()); }
         let inline_xq = xq != 0 && n % 32 == 0 && (self.0.llama == 0 || n % 256 == 0);
         let q = if inline_xq { xq } else { 0u64 };
-        self.run("hc_write_norm", &[self.0.llama], [hc, nt, 1],
+        let wg = hc_norm_wg(nt, n);
+        self.run("hc_write_norm", &[self.0.llama, wg], [hc, nt, 1],
             &[&x, &0u64, &0u64, &w, &out, &q, &0u64, &(n as u32), &(hc as u32), &0u32, &eps])?;
         if xq != 0 && !inline_xq { self.quant_xq(out, hc * n, hc * n, nt, xq)?; }
         Ok(())
@@ -3860,7 +3871,8 @@ impl Backend for Vk {
         }
         let inline_xq = xq != 0 && n % 32 == 0 && (self.0.llama == 0 || n % 256 == 0);
         let q = if inline_xq { xq } else { 0u64 };
-        self.run("hc_write_norm", &[self.0.llama], [hc, nt, 1],
+        let wg = hc_norm_wg(nt, n);
+        self.run("hc_write_norm", &[self.0.llama, wg], [hc, nt, 1],
             &[&r, &out, &inj, &w, &xn, &q, &cnt, &(n as u32), &(hc as u32), &(clear as u32), &eps])?;
         if xq != 0 && !inline_xq { self.quant_xq(xn, hc * n, hc * n, nt, xq)?; }
         Ok(())
@@ -3946,7 +3958,7 @@ impl Backend for Vk {
             let gx = (64 / gy).max(1);
             self.run("qsa_score_s", &[], [gx, gy, 1], &[&q, &pool, &score, &step, &(r0 as i32), &(rows as u32), &(nbs as u32), &(top as u32)])?;
         } else {
-            let gx = if nbs >= 16384 { 128 } else { 64 };
+            let gx = qsa_score_gx(nbs);
             self.run("qsa_score", &[], [gx, rows.div_ceil(8), 1], &[&q, &pool, &score, &step, &(r0 as i32), &(rows as u32), &(nbs as u32), &(top as u32)])?;
         }
         self.run("qsa_select", &[], [rows, 1, 1], &[&score, &sel, &mask, &step, &(r0 as i32), &(nbs as u32), &(top as u32), &(sst as u32), &(mw as u32)])
@@ -4094,6 +4106,18 @@ impl Vk {
         self.run("moe_gemv_q", &spec, [rows.div_ceil(8 * rpw), k, z], &[&w, &ids, &xq, &y, &(stride as u64), &(w2 as u64), &(y2 as u64),
             &(rows as u32), &nc, &(xg as u32), &(ntok as u32), &(rpw as u32)])
     }
+}
+
+/// Workgroup size for `hc_write_norm`: one-token decodes with n <= 2048 (the LDS-cached path) use 512 threads
+/// (measured faster than 256 or 1024 on RDNA2: the 32-value quant blocks spread over 16 warps); prefill and wide rows
+/// keep 256. `STRATA_VK_HC_WG` overrides (256, 512, 1024).
+fn hc_norm_wg(nt: usize, n: usize) -> u32 {
+    static WG: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    let wg = *WG.get_or_init(|| {
+        std::env::var("STRATA_VK_HC_WG").ok().and_then(|v| v.parse().ok())
+            .filter(|&v| matches!(v, 256u32 | 512 | 1024)).unwrap_or(512)
+    });
+    if nt == 1 && (256..=2048).contains(&n) { wg } else { 256 }
 }
 
 /// Does memory type `f` serve an allocation wanted for `want`? Memory the GPU does not cache (AMD flags 0xc0) only
@@ -5018,7 +5042,7 @@ mod tests {
         let mut next = || -> u64 { s ^= s << 13; s ^= s >> 7; s ^= s << 17; s };
         let top = 512usize;
         let sst = 4 * top + 8;
-        for &(pos, rows, tie_heavy) in &[(2048usize, 4usize, false), (25_000, 4, false), (50_000, 4, true)] {
+        for &(pos, rows, tie_heavy) in &[(2048usize, 4usize, false), (25_000, 4, false), (50_000, 4, true), (102_400, 1, false)] {
             let nbs = (pos + rows + 4) / 4;
             let mut scores = vec![0f32; rows * nbs];
             for r in 0..rows {
@@ -6313,7 +6337,8 @@ mod tests {
 
     #[test]
     fn hc_fusion_shared_memory_fits_16kb() {
-        assert!(spv_smem::shared_bytes("hc_write_norm", &[0], 0).unwrap() <= 16384);
+        assert!(spv_smem::shared_bytes("hc_write_norm", &[0, 256], 0).unwrap() <= 16384);
+        assert!(spv_smem::shared_bytes("hc_write_norm", &[0, 1024], 0).unwrap() <= 16384);
         assert!(spv_smem::shared_bytes("hc_mix_q", &[0], 0).unwrap() <= 16384);
         for nt in 1u32..=4 {
             assert!(spv_smem::shared_bytes("hc_up_mix_q", &[0, nt], 0).unwrap() <= 16384);

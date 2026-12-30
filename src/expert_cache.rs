@@ -1298,9 +1298,15 @@ impl ExpertCache {
         if self.mapped { return Ok(false); }
         if self.profile.is_none() { return Ok(false); }
         anyhow::ensure!(!self.poisoned, "expert cache is poisoned after a failed device table sync");
+        self.decay();
+        self.swap(m, gpu, max_swaps)
+    }
+
+    /// Apply the per-window decay of the routing counts without swapping (no expert missed in the window, so no
+    /// non-resident expert became hotter).
+    pub fn decay(&mut self) {
         for c in &mut self.counts { *c *= KEEP; }
         for c in &mut self.long { *c *= LONG_KEEP; }
-        self.swap(m, gpu, max_swaps)
     }
 
     fn swap(&mut self, m: &dyn ExpertSource, gpu: &dyn Backend, max_swaps: usize) -> anyhow::Result<bool> {

@@ -18,7 +18,33 @@ void main() {
     FV4 pool4 = FV4(uint64_t(p.pool));
     if (p.rows == 1u) {  // decode/verify row: keep the 4 heads in registers and scatter-reduce all 4 together
         vec4 qh0 = q4.v[lane], qh1 = q4.v[32u + lane], qh2 = q4.v[64u + lane], qh3 = q4.v[96u + lane];
-        for (uint b = gl_WorkGroupID.x * 8u + w; b < nbm; b += gl_NumWorkGroups.x * 8u) {
+        uint step = gl_NumWorkGroups.x * 8u, b = gl_WorkGroupID.x * 8u + w;
+        // Two blocks per iteration: issue both pool loads before the reductions to overlap DRAM latency.
+        for (; b + step < nbm; b += 2u * step) {
+            vec4 k0 = pool4.v[b * 32u + lane], k1 = pool4.v[(b + step) * 32u + lane];
+            float p0 = dot(qh0, k0), p1 = dot(qh1, k0), p2 = dot(qh2, k0), p3 = dot(qh3, k0);
+            float q0 = dot(qh0, k1), q1 = dot(qh1, k1), q2 = dot(qh2, k1), q3 = dot(qh3, k1);
+            bool hi = (lane & 16u) != 0u;
+            p0 = (hi ? p2 : p0) + subgroupShuffleXor(hi ? p0 : p2, 16u);
+            p1 = (hi ? p3 : p1) + subgroupShuffleXor(hi ? p1 : p3, 16u);
+            q0 = (hi ? q2 : q0) + subgroupShuffleXor(hi ? q0 : q2, 16u);
+            q1 = (hi ? q3 : q1) + subgroupShuffleXor(hi ? q1 : q3, 16u);
+            hi = (lane & 8u) != 0u;
+            p0 = (hi ? p1 : p0) + subgroupShuffleXor(hi ? p0 : p1, 8u);
+            q0 = (hi ? q1 : q0) + subgroupShuffleXor(hi ? q0 : q1, 8u);
+            p0 += subgroupShuffleXor(p0, 4u);
+            q0 += subgroupShuffleXor(q0, 4u);
+            p0 += subgroupShuffleXor(p0, 2u);
+            q0 += subgroupShuffleXor(q0, 2u);
+            p0 += subgroupShuffleXor(p0, 1u);
+            q0 += subgroupShuffleXor(q0, 1u);
+            float a0 = max(shfl32(p0, 0u), 0.0), a1 = max(shfl32(p0, 8u), 0.0);
+            float a2 = max(shfl32(p0, 16u), 0.0), a3 = max(shfl32(p0, 24u), 0.0);
+            float b0 = max(shfl32(q0, 0u), 0.0), b1 = max(shfl32(q0, 8u), 0.0);
+            float b2 = max(shfl32(q0, 16u), 0.0), b3 = max(shfl32(q0, 24u), 0.0);
+            if (lane == 0u) { p.score.v[b] = ((a0 + a1) + a2 + a3) * INV_SQRT128; p.score.v[b + step] = ((b0 + b1) + b2 + b3) * INV_SQRT128; }
+        }
+        if (b < nbm) {
             vec4 k = pool4.v[b * 32u + lane];
             float pv0 = dot(qh0, k), pv1 = dot(qh1, k), pv2 = dot(qh2, k), pv3 = dot(qh3, k);
             bool hi = (lane & 16u) != 0u;

@@ -402,8 +402,9 @@ void qw_sb(U8 w, uint b, uint sub, bool full, out uint lo, out uint hi, out floa
         uint sh = 8u * (bit & 3u), sa = (sc1 >> sh) & 255u, sc = (sc2 >> sh) & 255u, se = (sc3 >> sh) & 255u;
         uint s = bit < 4u ? (sa & 63u) : ((se & 15u) | ((sa >> 6u) << 4u));
         uint mi = bit < 4u ? (sc & 63u) : ((se >> 4u) | ((sc >> 6u) << 4u));
-        d = h2f(dm & 0xFFFFu) * float(s);
-        m = h2f(dm >> 16u) * float(mi);
+        vec2 dmf = unpackHalf2x16(dm);
+        d = dmf.x * float(s);
+        m = dmf.y * float(mi);
         uvec2 qv = ld8(w, b + (T == 12u ? 16u : 48u) + 32u * j + 8u * q);
         lo = (qv.x >> (4u * h)) & 0x0F0F0F0Fu;
         hi = (qv.y >> (4u * h)) & 0x0F0F0F0Fu;
