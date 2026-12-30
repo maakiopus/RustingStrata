@@ -559,6 +559,63 @@ void qw_sb(U8 w, uint b, uint sub, bool full, out uint lo, out uint hi, out floa
     qw(w, b, sub, lo, hi, d, m);
 }
 
+// Two consecutive 8-value chunks (sub even) of the IQ block types: header fields shared by both chunks are loaded once.
+void qw2(U8 w, uint b, uint sub, out uint lo0, out uint hi0, out uint lo1, out uint hi1, out float d, out float m) {
+    uint ib = sub >> 2u, l = sub & 3u, l1 = l + 1u;
+    m = 0.0;
+    if (T == 21) {  // IQ3_S
+        float d0 = ldh(w, b);
+        uint qq0 = ld16(w, b + 2u + 2u * sub), qq1 = ld16(w, b + 4u + 2u * sub);
+        uint hb = u8_(w, b + 66u + ib);
+        uint sg = ld16(w, b + 74u + sub);
+        uint sc = (u8_(w, b + 106u + (ib >> 1u)) >> (4u * (ib & 1u))) & 15u;
+        d = d0 * float(1u + 2u * sc);
+        uint g00 = IQ3S_GRID[(qq0 & 255u) | ((hb << (8u - 2u * l)) & 256u)];
+        uint g01 = IQ3S_GRID[(qq0 >> 8u) | ((hb << (7u - 2u * l)) & 256u)];
+        uint g10 = IQ3S_GRID[(qq1 & 255u) | ((hb << (8u - 2u * l1)) & 256u)];
+        uint g11 = IQ3S_GRID[(qq1 >> 8u) | ((hb << (7u - 2u * l1)) & 256u)];
+        lo0 = apply_signs(g00, sg & 15u); hi0 = apply_signs(g01, (sg >> 4u) & 15u);
+        lo1 = apply_signs(g10, (sg >> 8u) & 15u); hi1 = apply_signs(g11, (sg >> 12u) & 15u);
+    } else if (T == 18) {  // IQ3_XXS
+        float d0 = ldh(w, b);
+        uint qq0 = ld16(w, b + 2u + 2u * sub), qq1 = ld16(w, b + 4u + 2u * sub);
+        uint aux = ld32(w, b + 66u + 4u * ib);
+        d = d0 * (0.5 + float(aux >> 28u)) * 0.5;
+        uint sg0 = ksign((aux >> (7u * l)) & 127u), sg1 = ksign((aux >> (7u * l1)) & 127u);
+        lo0 = apply_signs(IQ3XXS_GRID[qq0 & 255u], sg0 & 15u); hi0 = apply_signs(IQ3XXS_GRID[qq0 >> 8u], sg0 >> 4u);
+        lo1 = apply_signs(IQ3XXS_GRID[qq1 & 255u], sg1 & 15u); hi1 = apply_signs(IQ3XXS_GRID[qq1 >> 8u], sg1 >> 4u);
+    } else if (T == 16) {  // IQ2_XXS
+        float d0 = ldh(w, b);
+        uint qs = ld16(w, b + 2u + 8u * ib + l);
+        uint aux = ld32(w, b + 6u + 8u * ib);
+        d = d0 * (0.5 + float(aux >> 28u)) * 0.25;
+        uint sg0 = ksign((aux >> (7u * l)) & 127u), sg1 = ksign((aux >> (7u * l1)) & 127u);
+        uint64_t g0 = IQ2XXS_GRID[qs & 255u], g1 = IQ2XXS_GRID[qs >> 8u];
+        lo0 = apply_signs(uint(g0), sg0 & 15u); hi0 = apply_signs(uint(g0 >> 32u), sg0 >> 4u);
+        lo1 = apply_signs(uint(g1), sg1 & 15u); hi1 = apply_signs(uint(g1 >> 32u), sg1 >> 4u);
+    } else if (T == 17) {  // IQ2_XS
+        float d0 = ldh(w, b);
+        uint k0 = ld16(w, b + 2u + 2u * sub), k1 = ld16(w, b + 4u + 2u * sub);
+        uint sc = u8_(w, b + 66u + ib);
+        d = d0 * (0.5 + float((l & 2u) == 0u ? (sc & 15u) : (sc >> 4u))) * 0.25;
+        uint64_t g0 = IQ2XS_GRID[k0 & 511u], g1 = IQ2XS_GRID[k1 & 511u];
+        uint sg0 = ksign(k0 >> 9), sg1 = ksign(k1 >> 9);
+        lo0 = apply_signs(uint(g0), sg0 & 15u); hi0 = apply_signs(uint(g0 >> 32u), sg0 >> 4u);
+        lo1 = apply_signs(uint(g1), sg1 & 15u); hi1 = apply_signs(uint(g1 >> 32u), sg1 >> 4u);
+    } else {  // T == 22, IQ2_S
+        float d0 = ldh(w, b);
+        uint sc = u8_(w, b + 74u + ib);
+        uint qs = ld16(w, b + 2u + 4u * ib + l);
+        uint hb = u8_(w, b + 66u + ib);
+        uint sg = ld16(w, b + 34u + 4u * ib + l);
+        d = d0 * (0.5 + float((l & 2u) == 0u ? (sc & 15u) : (sc >> 4u))) * 0.25;
+        uint64_t g0 = IQ2S_GRID[(qs & 255u) | ((hb << (8u - 2u * l)) & 0x300u)];
+        uint64_t g1 = IQ2S_GRID[(qs >> 8u) | ((hb << (8u - 2u * l1)) & 0x300u)];
+        lo0 = apply_signs(uint(g0), sg & 15u); hi0 = apply_signs(uint(g0 >> 32u), (sg >> 4u) & 15u);
+        lo1 = apply_signs(uint(g1), (sg >> 8u) & 15u); hi1 = apply_signs(uint(g1 >> 32u), (sg >> 12u) & 15u);
+    }
+}
+
 // Codebook points of trellis step t of the 4 K code bytes at o (quant::tq_points; K 8 for TQ2_T, 6 TQK6, 7 TQK7).
 void tq_points(U8 w, uint o, uint K, uint t, out uint pa, out uint pb) {
     uint s;

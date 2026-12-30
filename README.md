@@ -28,12 +28,12 @@ Host: AMD Ryzen 5 5600G, 38 GiB RAM, AMD Radeon RX 6700 XT 12 GB, RADV (Mesa 26.
 
 | Prompt | Context | Chunk | Prefill (tok/s) | Decode suffix (tok/s) | Decode no draft (tok/s) |
 |---:|---:|---:|---:|---:|---:|
-| 10K | 16384 | 8192 | 1813 | 280 | — |
-| 32K | 36864 | 8192 | 1785 | 266 | 86.4 |
-| 100K | 131072 | 8192 | 1619 | 218 | 75.4 |
+| 10K | 16384 | 8192 | 1815 | 277 | — |
+| 32K | 36864 | 8192 | 1786 | 264 | 87.2 |
+| 100K | 131072 | 8192 | 1620 | 205 | 76.6 |
 | 256K | 262144 | 4096 | 1104 | 151 | — |
 
-> **Note:** Measurements use `STRATA_PLE_TILE=256`. Decode suffix uses `--spec-type suffix` on the benchmark's repeated text (100% acceptance); it is not representative of varied prose. No-draft decode is the real proxy: 100K rose from 30.6 to 75.4 tok/s after parallel PLE reads, direct GEMV block decode and QSA score changes. The 256K row predates these changes.
+> **Note:** Measurements use `STRATA_PLE_TILE=256`. Decode suffix uses `--spec-type suffix` on the benchmark's repeated text (100% acceptance); it is not representative of varied prose. No-draft decode is the real proxy: 100K rose from 30.6 to 76.6 tok/s after parallel PLE reads, direct GEMV block decode, unfused MoE down/combine, QSA score and decode-loop changes; prefill varies about ±0.5% run to run. The 256K row predates these changes.
 
 Supported models: [Qwen3](docs/MODELS.md#qwen-models), [Qwen3-Next](docs/MODELS.md#qwen-models),
 [Qwen3.5/3.6](docs/MODELS.md#qwen-models), [Qwen3.8-Flash-Next](docs/MODELS.md#qwen-models),

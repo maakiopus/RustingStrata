@@ -75,6 +75,8 @@ void ldw_one(U8 wt, uint wr, uint wi, bool wok, uint n0, uint kb, out uvec4 wv, 
                 lo1 |= ((q1.x >> bit) & 0x01010101u) << 4u; hi1 |= ((q1.y >> bit) & 0x01010101u) << 4u;
             }
             wv = uvec4(lo0, hi0, lo1, hi1);
+        } else if (T == 16 || T == 17 || T == 18 || T == 21 || T == 22) {
+            qw2(wt, b, sub, wv.x, wv.y, wv.z, wv.w, d, m);
         } else {
             qw(wt, b, sub, wv.x, wv.y, d, m);
             qw(wt, b, sub + 1u, wv.z, wv.w, d1, m1);

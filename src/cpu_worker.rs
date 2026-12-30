@@ -382,6 +382,18 @@ impl CpuWorker {
         (0..k).map(|j| (v[j] as i32, f32::from_bits(v[k + j]), v[2 * k + j] as i32)).collect()
     }
 
+    /// Read this layer's routing ids, weights and slots into `v` (reused across layers), returning the slot count.
+    pub fn routing_into(&self, il: usize, v: &mut Vec<u32>) -> usize {
+        let b = il * self.layout.stride;
+        let rd = |o: usize| unsafe { (self.host as *const u32).add(b + o).read_volatile() };
+        let k = self.layout.k * (rd(NTOK) as usize).clamp(1, TMAX);
+        let len = (3 * k).next_multiple_of(4);
+        v.clear();
+        v.resize(len, 0);
+        unsafe { read_wc((self.host as *const u32).add(b + IDS), v) };
+        k
+    }
+
     /// The first layer whose combine gave up waiting (verdict 2) in the last request: the layers before it ran.
     pub fn stalled_layer(&self) -> Option<usize> {
         self.layers.iter().copied().find(|&il| unsafe { (self.host as *const u32).add(il * self.layout.stride + VERDICT).read_volatile() } == 2)

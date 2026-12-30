@@ -2846,13 +2846,13 @@ fn attn_prefill_q8_kv_is_repeatable() {
 fn qsa_chunk_kernels_match_per_row_kernels() {
     let (nbs, top) = (4096usize, 512usize);
     let sst = 1 + 4 * top + 4;  // as the model sizes it: room for the partial last block of each row
-    let q_all = xs(40 * 512 + 11)[11..].to_vec();
+    let q_all = xs(256 * 512 + 11)[11..].to_vec();
     let keys = xs(nbs * 128 + 29)[29..].to_vec();
     for (bk, gpu) in common::backends() {
         let g = &*gpu;
         let pool = up(g, &keys);
         // The first rows of the low start have `top` blocks or fewer (no selection), the later ones cross it.
-        for (rows, p0) in [(20usize, 4 * top - 8), (24, 4 * nbs - 31), (40, 3 * nbs + 5)] {
+        for (rows, p0) in [(20usize, 4 * top - 8), (24, 4 * nbs - 31), (40, 3 * nbs + 5), (256, 3 * nbs + 5)] {
             let q = up(g, &q_all[..rows * 512]);
             let step = up(g, &[p0 as i32, 0]);
             let (s_chunk, l_chunk) = (g.zeros::<f32>(rows * nbs).unwrap(), g.zeros::<i32>(rows * sst).unwrap());

@@ -6959,18 +6959,25 @@ impl<'a> GpuModel<'a> {
         let fast = self.expert_fast_path();
         let k = self.m.cfg.n_expert_used;
         if let (Some(cache), Some(w)) = (self.cache.as_mut(), self.worker.as_ref()) {
+            let (mut route, mut ids) = (Vec::new(), Vec::new());
             for il in self.first..self.first + self.layers.len() {
                 if cache.layer(il).is_none() { continue; }
                 // Fast path: every routed expert of the layer is resident by construction, so each token reads k
                 // hits and the mailbox is not touched. Reading it back to learn that would cost what R2 removes.
                 if fast { self.hits += k * nt; continue; }
-                let r = w.routing(il);
+                let kt = w.routing_into(il, &mut route);
                 self.mailbox_reads.set(self.mailbox_reads.get() + 1);
-                let (hits, misses) = tally(&r);
+                let (mut hits, mut misses) = (0usize, 0usize);
+                ids.clear();
+                ids.reserve(kt);
+                for j in 0..kt {
+                    ids.push(route[j] as i32);
+                    if (route[2 * kt + j] as i32) < 0 { misses += 1; } else { hits += 1; }
+                }
                 self.hits += hits;
                 self.misses += misses;
                 debug_assert!(misses == 0 || !cache.fully_resident(), "a missed expert in a fully resident cache");
-                cache.record(il, &r.iter().map(|x| x.0).collect::<Vec<_>>());
+                cache.record(il, &ids);
             }
             self.cpu_time = w.busy();
             // No swap can be beneficial with no miss: `adapt` would only scan all 10240 entries (R2).

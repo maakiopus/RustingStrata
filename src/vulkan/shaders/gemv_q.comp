@@ -51,6 +51,9 @@ void main() {
     if (SPLIT == 1) {
         // Four super-blocks per iteration so their loads overlap (kernels.cu: unroll 4); the sums keep their order.
         uint s = 0;
+        if (NT == 1u) {
+            for (; s + 8 <= nsb; s += 8) [[unroll]] for (uint j = 0; j < 8; j++) sb_step(xd, w, wrow, lane, s + j, true, acc);
+        }
         if (NT <= 4) {
             for (; s + 4 <= nsb; s += 4) [[unroll]] for (uint j = 0; j < 4; j++) sb_step(xd, w, wrow, lane, s + j, true, acc);
         }

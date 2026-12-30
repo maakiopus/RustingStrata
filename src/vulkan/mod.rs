@@ -1004,7 +1004,7 @@ impl Vk {
         let ts_period = limits.timestamp_period;
         let rcp_d = dev_props.vendor_id == 0x1002;
         let intel = dev_props.vendor_id == 0x8086;
-        let fuse_down = !intel;
+        let fuse_down = std::env::var("STRATA_VK_FUSE_DOWN").ok().map_or(!intel && !rdna2, |v| v != "0");
         let fast_sum = intel && !crate::cuda::llama_numerics() && std::env::var("STRATA_VK_FAST_SUM").as_deref() == Ok("1");
         let gemv_wgs = std::env::var("STRATA_VK_GEMV_WGS").ok().and_then(|v| v.parse().ok()).unwrap_or(if intel { 128 } else { 0 });
         let mm = tune_flag("STRATA_VK_MM", intel) && limits.max_compute_work_group_invocations >= 512;
@@ -3683,12 +3683,13 @@ impl Vk {
             _ => 17,
         };
         let spec = [&ws[..], &[max_nm]].concat();
-        let rpw = if max_nm > 1 {
+        let z = if pair.is_some() { 2 } else { 1 };
+        let rpw = if max_nm > 1 || self.0.moe_rpw_num != 8192 {
             if self.0.moe_rpw_num == 0 { 1 } else { (self.0.moe_rpw_num / cols).clamp(1, 32) }
         } else {
-            (4096 / cols).max(1)
+            // Aim for about 512 workgroups so a one-token MoE GEMV fills the GPU without a short tail wave.
+            ((rows * k * z) / 4096).clamp(1, 32)
         };
-        let z = if pair.is_some() { 2 } else { 1 };
         self.run("moe_gemv_q", &spec, [rows.div_ceil(8 * rpw), k, z], &[&w, &ids, &xq, &y, &(stride as u64), &(w2 as u64), &(y2 as u64),
             &(rows as u32), &nc, &(xg as u32), &(ntok as u32), &(rpw as u32)])
     }
@@ -4861,6 +4862,8 @@ mod tests {
         for &(ty, rows, cols) in &[
             (GgmlType::IQ3XXS, 192usize, 256usize),
             (GgmlType::IQ3XXS,  65usize, 256usize),
+            (GgmlType::IQ3S,   131usize, 256usize),
+            (GgmlType::IQ2XXS,  67usize, 256usize),
             (GgmlType::IQ2S,   131usize, 256usize),
             (GgmlType::IQ2XS,   13usize, 256usize),
             (GgmlType::IQ4NL,  195usize, 256usize),
