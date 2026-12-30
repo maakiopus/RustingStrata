@@ -345,7 +345,8 @@ struct Inner {
     /// (0 = never, except on Intel: 128).
     gemv_wgs: u32,
     /// moe_gemv_q: rows-per-warp numerator (`rpw = (moe_rpw_num / cols).clamp(1, 32)`) for multi-token `max_nm > 1`
-    /// dispatches (default 8192; 0 falls back to 1). Cached at init to avoid per-dispatch env lookups.
+    /// dispatches (default 8192; 0 falls back to 1); changing it also overrides the single-token ~512-workgroup
+    /// heuristic. Cached at init to avoid per-dispatch env lookups.
     moe_rpw_num: usize,
     /// The device has (and the kernels use) shaderFloat64; without it the `SPV_NOFP64` variants run.
     fp64: bool,
@@ -6123,4 +6124,7 @@ mod label_tests {
     fn flush_span_of_no_dispatch_is_zero() {
         assert_eq!(flush_span(&[], 0), 0);
         assert_eq!(flush_span(&[5, 9], 0), 0);
-        assert_eq!(flush_span(&[3, 4
+        assert_eq!(flush_span(&[3, 4, 7, 12], 2), 9);
+        assert_eq!(flush_span(&[3, 4], 2), 0);
+    }
+}
