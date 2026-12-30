@@ -29,6 +29,21 @@ vulkan: AMD Radeon RX 9070 XT (radv Mesa 26.2.5), device-coherent memory yes, co
 
 Current builds add `int8 dot product` and `maxComputeSharedMemorySize` to the line.
 
+## RDNA2 (gfx1030 to gfx1032)
+
+RDNA2 has no cooperative matrices. Its Vulkan prefill GEMMs (`gemmi_r2` for int8 dot-product weights, `gemm_f_r2`
+for f16/f32) use 4x4 output tiles per thread with the native `v_dot4_i32_i8`, 9-uvec2 padded rows with 64-bit LDS
+loads, and scale/min loads deferred past the dot loop (80 VGPR, 12 waves a SIMD on Qwen4). `STRATA_VK_NO_R2_GEMM=1`
+selects the generic Vulkan GEMMs instead.
+
+The QSA gather prefill kernel (`attn_prefill_gather`, selected by `STRATA_VK_QSA_GATHER`) splits a KV head's query
+heads into groups of 4, stores non-rotated queries transposed in shared memory, prefetches K and V rows together
+per 32-cell chunk, and double-buffers the score/weight arrays. On an RX 6700 XT (gfx1031, RADV, Mesa 26.3.3) with
+Qwen4 Swift IQ3_XXS, 10K prompt, chunk 8192, suffix drafting and `STRATA_VK_QSA_GATHER=4096`: attention trace time
+dropped from 2.149 to 1.507 s (-30%) and prefill rose from 1633 to 1717 tok/s (+5.2%). The same build measured
+1726 tok/s at 10K with `--vram-margin 128` and 1632 tok/s at 32K. The HIP backend also enables its RDNA2 int8
+prefill and wave32 QSA gather by default on gfx1030..gfx1032; see [HIP.md](HIP.md).
+
 ## Known issues
 
 | Symptom | What to do |
@@ -59,7 +74,8 @@ Environment variables. If one of them makes a problem go away, say which one in 
 | `STRATA_VK_ATTN_BUDGET=N` | Query-key pairs of prefill attention per submit. Always wins over the adaptive sizing above, and setting it skips the measurement and its journal line. `0` turns slicing off. Without adaptive sizing the defaults are 268435456 with cooperative matrices and 33554432 without; Inkling 2 always uses 33554432. |
 | `STRATA_VK_ATTN_DOTK=1` | int8-dot QK prefill attention on the hardware 4x8 dot products: Q is quantized per query row to int8, the K cache's own codes feed the dots losslessly — one kernel, `attn_prefill_tile_dot`, whose K-mode algebra is a spec-constant branch (the exact +8 / −16 / affine-min corrections of the q4/q5/q2 paths included) — so only Q adds noise. Needs the tiled path (no cooperative matrices), a q8/q4/q2/q5 K cache (`--kv q8/q4/q2/q5`), a non-turbo V cache and head_dim 128 or 256; anything else falls back to the f16 tile. Numeric by design (Q quantization noise the f16 path does not have), so default off; one journal line (`vk attn int8-dot`) says whether it engaged. |
 | `STRATA_VK_DP_OLD` | The old per-query prefill attention fallback instead of the tiled one. |
-| `STRATA_VK_QSA_GATHER=N` | Experimental Vulkan-only Qwen4 (QSA) prefill opt-in: from prompt position N on, attention reads only each token's selected cells instead of sweeping every key up to the diagonal; unset or `0` keeps the tile sweep. Flat at depth: 7.5x less attention time per chunk at 61K on an RX 9070 XT; 2.9x faster prefill at 245K. Not with a turbo K/V cache. |
+| `STRATA_VK_QSA_GATHER=N` | Experimental Vulkan-only Qwen4 (QSA) prefill opt-in: from prompt position N on, attention reads only each token's selected cells instead of sweeping every key up to the diagonal; unset or `0` keeps the tile sweep. Flat at depth: 7.5x less attention time per chunk at 61K on an RX 9070 XT; 2.9x faster prefill at 245K. Not with a turbo K/V cache. On RX 6700 XT, 4096 was the measured threshold for Qwen4 at 10K (see above). |
+| `STRATA_VK_NO_R2_GEMM=1` | Use the generic Vulkan GEMMs instead of the RDNA2 `gemmi_r2` / `gemm_f_r2` kernels (slower; comparison only). |
 | `STRATA_VK_NO_COND` | No conditional rendering. |
 | `STRATA_VK_DP4=0` or `1` | Float GEMM (`0`) or int8 dot-product GEMM (`1`) on a card without int8 cooperative matrices. |
 | `STRATA_VK_NO_TQ` | No separate transfer queue for expert uploads. On RADV there is one only with `RADV_EXPERIMENTAL=transfer_queue`. |

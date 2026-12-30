@@ -11,7 +11,8 @@ layout(local_size_x = 256) in;
 // the eight partials and applies 1 / sum and the output gate as attn_merge does. fp32 dots in cell order (the tile
 // path rounds q and the softmax weights to f16, so the two agree only to that rounding). Supports all KV modes
 // including turbo4/turbo3/turbo2: TQ_K rotates Q in shared memory once before the loop and TQ_V inverse-rotates the
-// merged head output before the gate.
+// merged head output before the gate. Non-TQ_K queries are stored transposed so dot reads hit distinct LDS banks,
+// K and V rows are prefetched together per chunk, and ss/sc are double-buffered so the loop needs no trailing barrier.
 layout(constant_id = 1) const uint G = 8;  // query heads of one KV head: 1, 2, 4, 8, 12 or 16
 const uint PER = 8, HD = 256, C = 32, J = 4, NW = 8;  // dims per lane; cells per chunk, per subgroup; subgroups
 // Heads per score scatter: J * GB <= 32 scores share one subgroup reduction; G / GB scatters a chunk.

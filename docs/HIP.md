@@ -140,7 +140,7 @@ The 515 quantizes a chunk still runs are the routed down projections'.
 
 `STRATA_MMQ=` (empty) forces the f16 GEMM for every type; `STRATA_MMQ=q4_k,q6_k` names the types that keep it. The
 int8 path needs a multiple of 128 columns, and a card with an int8 branch: gfx11/gfx12 with `STRATA_HIP_WMMA` on
-(8-bit WMMA), or gfx1030..gfx1032 by default on the native `__dp4a` (`v_dot4_i32_i8`; `STRATA_HIP_RDNA2=0` or `STRATA_NO_DP4A=1` keeps the f16 GEMM).
+(8-bit WMMA), or gfx1030..gfx1032 by default on the native `__dp4a` (`v_dot4_i32_i8`; `STRATA_HIP_RDNA2=0` or `STRATA_NO_DP4A=1` keeps the f16 GEMM and the scalar gather).
 
 With the RDNA2 int8 path enabled the gather runs the wave32 kernel (`attn_prefill_gather_w32`, f16 or q8 cache, head_dim 256, 8 query
 heads a KV head): one wave a block, a lane a selected cell, f16x2 dots for Q K and one online softmax a wave.
