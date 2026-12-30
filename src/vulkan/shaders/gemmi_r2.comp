@@ -146,19 +146,8 @@ void main() {
 
             if (ty * 4u < sub_cnt) {
                 [[dont_unroll]] for (uint h = 0u; h < 64u / KS; h++) {
-                    float da[4], sa[4], db[4], mb[4];
                     uint d_idx = (h * KS) / 32u;
                     uint w_idx = (h * KS) / 16u;
-                    [[unroll]] for (uint i = 0u; i < 4u; i++) {
-                        uint r = ty * 4u + i;
-                        da[i] = xd[r * 2u + d_idx];
-                        sa[i] = MIN ? (KS == 32u ? (xsum[r * 4u + 2u * h] + xsum[r * 4u + 2u * h + 1u]) : xsum[r * 4u + h]) : 0.0;
-                    }
-                    [[unroll]] for (uint j = 0u; j < 4u; j++) {
-                        uint n = tx + 16u * j;
-                        db[j] = wsc[n * 4u + w_idx];
-                        mb[j] = MIN ? wmn[n * 4u + w_idx] : 0.0;
-                    }
                     int c[4][4];
                     [[unroll]] for (uint i = 0u; i < 4u; i++)
                         [[unroll]] for (uint j = 0u; j < 4u; j++) c[i][j] = I2F_BIAS;
@@ -175,6 +164,17 @@ void main() {
                                 [[unroll]] for (uint j = 0u; j < 4u; j++)
                                     c[i][j] += dotPacked4x8EXT(xw[i], ww[j]);
                         }
+                    }
+                    float da[4], sa[4], db[4], mb[4];
+                    [[unroll]] for (uint i = 0u; i < 4u; i++) {
+                        uint r = ty * 4u + i;
+                        da[i] = xd[r * 2u + d_idx];
+                        sa[i] = MIN ? (KS == 32u ? (xsum[r * 4u + 2u * h] + xsum[r * 4u + 2u * h + 1u]) : xsum[r * 4u + h]) : 0.0;
+                    }
+                    [[unroll]] for (uint j = 0u; j < 4u; j++) {
+                        uint n = tx + 16u * j;
+                        db[j] = wsc[n * 4u + w_idx];
+                        mb[j] = MIN ? wmn[n * 4u + w_idx] : 0.0;
                     }
                     [[unroll]] for (uint i = 0u; i < 4u; i++)
                         [[unroll]] for (uint j = 0u; j < 4u; j++)

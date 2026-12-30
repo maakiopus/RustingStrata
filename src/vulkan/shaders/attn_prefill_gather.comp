@@ -2,7 +2,8 @@
 layout(local_size_x = 256) in;
 #include "common.glsl"
 // QSA gather prefill (head_dim 256), as attn_prefill_gather_t in kernels.cu (see there). Workgroup (x, y): token x
-// (position step[0] + x) and the G = nh / nkv query heads of KV head y. The token attends only its `sel` row of
+// (position step[0] + x) and G query heads of one KV head (KV heads split into query-head groups of G=4 when
+// g = nh / nkv > 4, so y = kvh * (g / G) + group). The token attends only its `sel` row of
 // cells (qsa_select's cell-list mode: [count, cells...], count -1 = dense row 0 ..= pos), so the cost is flat in
 // depth where attn_prefill_256 sweeps every key tile up to the diagonal. The loop is attn_decode.comp's (one split):
 // eight subgroups take J = 4 cells of each chunk of C = 32, lane owns the 8 dims at lane * 8, per-subgroup partial
@@ -36,7 +37,10 @@ void ldrow(U32 c, uint r, bool ok, bool key, out uint w[PER / 2]) {
 }
 
 void main() {
-    uint t = gl_WorkGroupID.x, g = gl_WorkGroupID.y, tid = gl_LocalInvocationID.x, w = WARP, lane = LANE, h0 = g * G;
+    uint t = gl_WorkGroupID.x, g = gl_WorkGroupID.y, tid = gl_LocalInvocationID.x, w = WARP, lane = LANE;
+    uint gtot = p.nh / p.nkv;
+    uint groups = gtot / G;
+    uint kvh = g / groups, h0 = kvh * gtot + (g % groups) * G;
     float ninf = uintBitsToFloat(0xff800000u);
     uint so = t * p.sst;
     int cnt = p.sel.v[so];
@@ -62,7 +66,7 @@ void main() {
         float kf[J][PER];
         [[unroll]] for (uint j = 0; j < J; j++) {
             uint tt = c0 + w * J + j, kr[PER / 2];
-            ldrow(p.kc, ((cell(min(tt, n - 1)) * p.nkv + g) * HD + lane * PER) / 2, tt < n, true, kr);
+            ldrow(p.kc, ((cell(min(tt, n - 1)) * p.nkv + kvh) * HD + lane * PER) / 2, tt < n, true, kr);
             [[unroll]] for (uint d = 0; d < PER; d++) kf[j][d] = hraw(kr[d / 2], d);
         }
         [[unroll]] for (uint hb = 0; hb < G; hb += GB) {
@@ -103,7 +107,7 @@ void main() {
         }
         [[unroll]] for (uint j = 0; j < J; j++) {
             uint tt = c0 + w * J + j, vr[PER / 2];
-            ldrow(p.vc, ((cell(min(tt, n - 1)) * p.nkv + g) * HD + lane * PER) / 2, tt < n, false, vr);
+            ldrow(p.vc, ((cell(min(tt, n - 1)) * p.nkv + kvh) * HD + lane * PER) / 2, tt < n, false, vr);
             float vf[PER];
             [[unroll]] for (uint d = 0; d < PER; d++) vf[d] = hraw(vr[d / 2], d);
             [[unroll]] for (uint i = 0; i < G; i++) {

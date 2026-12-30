@@ -3420,7 +3420,7 @@ impl Backend for Vk {
         }
         Ok(())
     }
-    /// attn_prefill_gather.comp: one workgroup per (token, KV head), flat in depth (about idx_top_k cells a token),
+    /// attn_prefill_gather.comp: one workgroup per (token, KV head query-group), flat in depth (about idx_top_k cells a token),
     /// so a chunk is one dispatch; the sweep's query slicing against amdgpu's job timeout is not needed.
     fn attn_prefill_gather(&self, q: u64, kc: u64, vc: u64, qg: u64, out: u64, step: u64, t: usize, nh: usize, nkv: usize,
                            hd: usize, scale: f32, sel: u64, sst: usize) -> anyhow::Result<()> {
@@ -3428,7 +3428,10 @@ impl Backend for Vk {
         ensure!(crate::cuda::attn_prefill_gather_fits(nh, nkv, hd),
                 "attn_prefill_gather: head_dim {hd} with {nh} heads on {nkv} KV heads unsupported (256, group 1/2/4/8/12/16)");
         if t == 0 { return Ok(()); }
-        self.run("attn_prefill_gather", &[0, (nh / nkv) as u32], [t, nkv, 1],
+        let g = nh / nkv;
+        let gs = if g > 4 && g % 4 == 0 { 4 } else { g };
+        let groups = g / gs;
+        self.run("attn_prefill_gather", &[0, gs as u32], [t, nkv * groups, 1],
                  &[&q, &kc, &vc, &qg, &out, &step, &sel, &(sst as u32), &(nh as u32), &(nkv as u32), &scale])
     }
     /// Supports all K/V cache modes including turbo4/turbo3/turbo2 (`attn_prefill_gather.comp` rotates Q and V).
