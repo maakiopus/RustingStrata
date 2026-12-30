@@ -26,7 +26,7 @@ void main() {
             float s = 0.0;
             [[unroll]] for (uint h = 0u; h < 4u; h++) {
                 float d = dot(sq[(j * 4u + h) * 32u + lane], k);
-                s += max(W64 ? warp_sum(d) : subgroupAdd(d), 0.0);
+                s += max(warp_sum(d), 0.0);
             }
             if (lane == 0u) p.score.v[(r1 + j) * p.nbs + b] = s * INV_SQRT128;
         }

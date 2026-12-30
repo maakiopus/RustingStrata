@@ -115,6 +115,7 @@ const SPV: &[(&str, &[u8])] = &[
     ("quant_xq", include_bytes!("spv/quant_xq.spv")),
     ("qsa_pool", include_bytes!("spv/qsa_pool.spv")),
     ("qsa_score", include_bytes!("spv/qsa_score.spv")),
+    ("qsa_score_s", include_bytes!("spv/qsa_score_s.spv")),
     ("qsa_select", include_bytes!("spv/qsa_select.spv")),
     ("rms_norm", include_bytes!("spv/rms_norm.spv")),
     ("rope_neox", include_bytes!("spv/rope_neox.spv")),
@@ -3429,7 +3430,7 @@ impl Backend for Vk {
                 "attn_prefill_gather: head_dim {hd} with {nh} heads on {nkv} KV heads unsupported (256, group 1/2/4/8/12/16)");
         if t == 0 { return Ok(()); }
         let g = nh / nkv;
-        let gs = if g > 4 && g % 4 == 0 { 4 } else { g };
+        let gs = if g % 8 == 0 { 8 } else if g > 4 && g % 4 == 0 { 4 } else { g };
         let groups = g / gs;
         self.run("attn_prefill_gather", &[0, gs as u32], [t, nkv * groups, 1],
                  &[&q, &kc, &vc, &qg, &out, &step, &sel, &(sst as u32), &(nh as u32), &(nkv as u32), &scale])
@@ -3543,7 +3544,11 @@ impl Backend for Vk {
     }
     fn qsa_select(&self, q: u64, pool: u64, score: u64, sel: u64, mask: u64, step: u64, r0: usize, rows: usize, nbs: usize, top: usize, sst: usize, mw: usize, _win: usize, _par: bool) -> anyhow::Result<()> {
         // `_win` (a sliding K/V window) is always 0 here: a QSA model on Vulkan opens none (`kv_reserve`).
-        self.run("qsa_score", &[], [64, rows.div_ceil(8), 1], &[&q, &pool, &score, &step, &(r0 as i32), &(rows as u32), &(nbs as u32), &(top as u32)])?;
+        if rows > 8 {
+            self.run("qsa_score_s", &[], [64, rows.div_ceil(16), 1], &[&q, &pool, &score, &step, &(r0 as i32), &(rows as u32), &(nbs as u32), &(top as u32)])?;
+        } else {
+            self.run("qsa_score", &[], [64, rows.div_ceil(8), 1], &[&q, &pool, &score, &step, &(r0 as i32), &(rows as u32), &(nbs as u32), &(top as u32)])?;
+        }
         self.run("qsa_select", &[], [rows, 1, 1], &[&score, &sel, &mask, &step, &(r0 as i32), &(nbs as u32), &(top as u32), &(sst as u32), &(mw as u32)])
     }
     fn router_topk(&self, p: u64, n: usize, k: usize, extra_scale: f32, ids: u64, wts: u64, t: usize, sigmoid: bool) -> anyhow::Result<()> {
@@ -4852,8 +4857,11 @@ mod tests {
             (GgmlType::IQ4NL,  195usize, 256usize),
             (GgmlType::Q2_0,   192usize, 256usize),
             (GgmlType::IQ1M,   131usize, 256usize),
+            (GgmlType::Q8_0,   131usize, 256usize),
+            (GgmlType::Q4K,     67usize, 256usize),
             (GgmlType::Q5K,     67usize, 256usize),
             (GgmlType::Q6K,    130usize, 256usize),
+            (GgmlType::Q2K,     67usize, 256usize),
         ] {
             let rb = (cols / ty.block_elems()) * ty.block_bytes();
             let n_exp = 6usize;
@@ -4864,10 +4872,15 @@ mod tests {
                 let d0 = half::f16::from_f32((((next() >> 40) as f32 / (1u64 << 24) as f32) * 0.04) + 0.005);
                 match ty {
                     GgmlType::Q6K => blk[208..210].copy_from_slice(&d0.to_le_bytes()),
-                    GgmlType::Q5K => {
+                    GgmlType::Q4K | GgmlType::Q5K => {
                         let dm = half::f16::from_f32((((next() >> 40) as f32 / (1u64 << 24) as f32) * 0.02) + 0.001);
                         blk[0..2].copy_from_slice(&d0.to_le_bytes());
                         blk[2..4].copy_from_slice(&dm.to_le_bytes());
+                    }
+                    GgmlType::Q2K => {
+                        blk[80..82].copy_from_slice(&d0.to_le_bytes());
+                        let dm = half::f16::from_f32(0.002);
+                        blk[82..84].copy_from_slice(&dm.to_le_bytes());
                     }
                     GgmlType::IQ1M => {
                         let bits = d0.to_bits();

@@ -50,8 +50,35 @@ void ldw_one(U8 wt, uint wr, uint wi, bool wok, uint n0, uint kb, out uvec4 wv, 
     if (wok) {
         uint b = (n0 + wr) * rowb(p.nk * 64u) + (kb >> 2u) * SBB;
         uint sub = (kb & 3u) * 8u + 2u * wi;
-        qw(wt, b, sub, wv.x, wv.y, d, m);
-        qw(wt, b, sub + 1u, wv.z, wv.w, d1, m1);
+        if (T == 8) {  // Q8_0: two 8-value chunks share one 32-value block scale
+            uint p = b + 34u * (sub >> 2u);
+            d = ldh(wt, p);
+            uvec2 v0 = ld8(wt, p + 2u + (sub & 3u) * 8u);
+            uvec2 v1 = ld8(wt, p + 2u + ((sub + 1u) & 3u) * 8u);
+            wv = uvec4(v0.x, v0.y, v1.x, v1.y);
+        } else if (T == 12 || T == 13) {  // Q4_K / Q5_K: both 8-value chunks share the 32-value sub-block scale and min
+            uint e = sub * 8u, j = e >> 6u, h = (e >> 5u) & 1u, r = e & 31u, bit = 2u * j + h;
+            U32 u = U32(uint64_t(wt) + b);
+            uint sh = 8u * (bit & 3u), sa = (u.v[1] >> sh) & 255u, sc = (u.v[2] >> sh) & 255u, se = (u.v[3] >> sh) & 255u;
+            uint s, mi;
+            if (bit < 4u) { s = sa & 63u; mi = sc & 63u; }
+            else { s = (se & 15u) | (sa >> 6u) << 4u; mi = (se >> 4u) | (sc >> 6u) << 4u; }
+            d = h2f(u.v[0] & 0xFFFFu) * float(s);
+            m = h2f(u.v[0] >> 16u) * float(mi);
+            uint off = b + (T == 12u ? 16u : 48u) + 32u * j + r;
+            uvec2 v0 = ld8(wt, off), v1 = ld8(wt, off + 8u);
+            uint lo0 = (v0.x >> (4u * h)) & 0x0F0F0F0Fu, hi0 = (v0.y >> (4u * h)) & 0x0F0F0F0Fu;
+            uint lo1 = (v1.x >> (4u * h)) & 0x0F0F0F0Fu, hi1 = (v1.y >> (4u * h)) & 0x0F0F0F0Fu;
+            if (T == 13u) {
+                uvec2 q0 = ld8(wt, b + 16u + r), q1 = ld8(wt, b + 24u + r);
+                lo0 |= ((q0.x >> bit) & 0x01010101u) << 4u; hi0 |= ((q0.y >> bit) & 0x01010101u) << 4u;
+                lo1 |= ((q1.x >> bit) & 0x01010101u) << 4u; hi1 |= ((q1.y >> bit) & 0x01010101u) << 4u;
+            }
+            wv = uvec4(lo0, hi0, lo1, hi1);
+        } else {
+            qw(wt, b, sub, wv.x, wv.y, d, m);
+            qw(wt, b, sub + 1u, wv.z, wv.w, d1, m1);
+        }
     }
 }
 

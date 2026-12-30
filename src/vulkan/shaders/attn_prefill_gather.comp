@@ -2,8 +2,8 @@
 layout(local_size_x = 256) in;
 #include "common.glsl"
 // QSA gather prefill (head_dim 256), as attn_prefill_gather_t in kernels.cu (see there). Workgroup (x, y): token x
-// (position step[0] + x) and G query heads of one KV head (KV heads split into query-head groups of G=4 when
-// g = nh / nkv > 4, so y = kvh * (g / G) + group). The token attends only its `sel` row of
+// (position step[0] + x) and G query heads of one KV head (G = 8 when the model has 8 query heads per KV head,
+// otherwise G <= 4 or when g > 4 and not a multiple of 8, so y = kvh * (g / G) + group). The token attends only its `sel` row of
 // cells (qsa_select's cell-list mode: [count, cells...], count -1 = dense row 0 ..= pos), so the cost is flat in
 // depth where attn_prefill_256 sweeps every key tile up to the diagonal. The loop is attn_decode.comp's (one split):
 // eight subgroups take J = 4 cells of each chunk of C = 32, lane owns the 8 dims at lane * 8, per-subgroup partial
@@ -12,11 +12,12 @@ layout(local_size_x = 256) in;
 // path rounds q and the softmax weights to f16, so the two agree only to that rounding). Supports all KV modes
 // including turbo4/turbo3/turbo2: TQ_K rotates Q in shared memory once before the loop and TQ_V inverse-rotates the
 // merged head output before the gate. Non-TQ_K queries are stored transposed so dot reads hit distinct LDS banks,
-// K and V rows are prefetched together per chunk, and ss/sc are double-buffered so the loop needs no trailing barrier.
+// one head's 8 query values are hoisted into registers for all J cells (4x fewer Q LDS reads), K and V rows are
+// prefetched together per chunk, and ss/sc are double-buffered so the loop needs no trailing barrier.
 layout(constant_id = 1) const uint G = 8;  // query heads of one KV head: 1, 2, 4, 8, 12 or 16
 const uint PER = 8, HD = 256, C = 32, J = 4, NW = 8;  // dims per lane; cells per chunk, per subgroup; subgroups
 // Heads per score scatter: J * GB <= 32 scores share one subgroup reduction; G / GB scatters a chunk.
-const uint GB = G % 8 == 0 ? 8 : G % 4 == 0 ? 4 : G % 2 == 0 ? 2 : 1;
+const uint GB = G >= 4u && G % 4u == 0u ? 4u : G % 2u == 0u ? 2u : 1u;
 layout(push_constant) uniform P { F32 q; U32 kc; U32 vc; F32 qg; F32 o; I32 step; I32 sel; uint sst; uint nh; uint nkv; float scale; } p;
 layout(buffer_reference, std430, buffer_reference_align = 16) buffer UV4 { uvec4 v[]; };
 shared float sq[(G > NW ? G : NW) * HD];  // G * HD query values, then NW * HD subgroup partials
@@ -84,15 +85,15 @@ void main() {
         }
         [[unroll]] for (uint hb = 0; hb < G; hb += GB) {
             float s_part[J * GB];
-            [[unroll]] for (uint j = 0; j < J; j++)
-                [[unroll]] for (uint i = 0; i < GB; i++) {
+            [[unroll]] for (uint i = 0; i < GB; i++) {
+                float qv[PER];
+                [[unroll]] for (uint d = 0; d < PER; d++) qv[d] = TQ_K ? sq[(hb + i) * HD + lane * PER + d] : sq[((hb + i) * PER + d) * 32u + lane];
+                [[unroll]] for (uint j = 0; j < J; j++) {
                     precise float s = 0.0;
-                    [[unroll]] for (uint d = 0; d < PER; d++) {
-                        float qv = TQ_K ? sq[(hb + i) * HD + lane * PER + d] : sq[((hb + i) * PER + d) * 32u + lane];
-                        s = fma(qv, kf[j][d], s);
-                    }
+                    [[unroll]] for (uint d = 0; d < PER; d++) s = fma(qv[d], kf[j][d], s);
                     s_part[j * GB + i] = s;
                 }
+            }
             {   // warp_sum_scatter<J * GB> (attn_decode.comp): lane l ends with the sum of s_part[l / (32 / (J * GB))]
                 const uint N = J * GB, L = 32 / N;
                 [[unroll]] for (uint S = N / 2; S >= 1; S /= 2) {

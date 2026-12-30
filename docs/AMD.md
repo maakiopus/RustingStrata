@@ -33,16 +33,20 @@ Current builds add `int8 dot product` and `maxComputeSharedMemorySize` to the li
 
 RDNA2 has no cooperative matrices. Its Vulkan prefill GEMMs (`gemmi_r2` for int8 dot-product weights, `gemm_f_r2`
 for f16/f32) use 4x4 output tiles per thread with the native `v_dot4_i32_i8`, 9-uvec2 padded rows with 64-bit LDS
-loads, and scale/min loads deferred past the dot loop (80 VGPR, 12 waves a SIMD on Qwen4). `STRATA_VK_NO_R2_GEMM=1`
-selects the generic Vulkan GEMMs instead.
+loads, scale/min loads deferred past the dot loop (80 VGPR, 12 waves a SIMD on Qwen4), and one block scale/min load
+per 16 values for Q8_0, Q4_K and Q5_K. `STRATA_VK_NO_R2_GEMM=1` selects the generic Vulkan GEMMs instead.
 
-The QSA gather prefill kernel (`attn_prefill_gather`, selected by `STRATA_VK_QSA_GATHER`) splits a KV head's query
-heads into groups of 4, stores non-rotated queries transposed in shared memory, prefetches K and V rows together
-per 32-cell chunk, and double-buffers the score/weight arrays. On an RX 6700 XT (gfx1031, RADV, Mesa 26.3.3) with
-Qwen4 Swift IQ3_XXS, 10K prompt, chunk 8192, suffix drafting and `STRATA_VK_QSA_GATHER=4096`: attention trace time
-dropped from 2.149 to 1.507 s (-30%) and prefill rose from 1633 to 1717 tok/s (+5.2%). The same build measured
-1726 tok/s at 10K with `--vram-margin 128` and 1632 tok/s at 32K. The HIP backend also enables its RDNA2 int8
-prefill and wave32 QSA gather by default on gfx1030..gfx1032; see [HIP.md](HIP.md).
+The QSA gather prefill kernel (`attn_prefill_gather`, selected by `STRATA_VK_QSA_GATHER`) uses one workgroup per
+KV head with all 8 query heads when a KV head has 8 query heads (G=8), otherwise groups of at most 4. It stores
+non-rotated queries transposed in shared memory, hoists one head's 8 query values into registers for all 4 cells
+in the chunk, prefetches K and V rows together per 32-cell chunk, and double-buffers the score/weight arrays.
+
+On an RX 6700 XT (gfx1031, RADV, Mesa 26.3.3) with Qwen4 Swift IQ3_XXS, 10K prompt, chunk 8192, suffix drafting and
+`STRATA_VK_QSA_GATHER=4096`: attention trace time dropped from 2.149 to 1.029 s (-52%) and prefill rose from 1645
+to 1769 tok/s (+7.5%) after the gather, gemmi_r2 and QSA changes; 32K reached 1756 tok/s. A 100K prompt at context
+131072 measured 1609 tok/s prefill and 198 tok/s suffix-verify decode, with GPU kernel time down from 131.48 to
+120.57 s (-8.3%) at the same settings. The HIP backend
+also enables its RDNA2 int8 prefill and wave32 QSA gather by default on gfx1030..gfx1032; see [HIP.md](HIP.md).
 
 ## Known issues
 
