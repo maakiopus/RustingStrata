@@ -1,4 +1,5 @@
 #version 460
+#extension GL_KHR_shader_subgroup_ballot : require
 layout(local_size_x = 1024) in;
 #include "common.glsl"
 // QSA block selection, as qsa_select in kernels.cu (see there): workgroup r keeps the top `top` blocks of row r by
@@ -45,7 +46,28 @@ void main() {
         barrier();
         for (uint i = tid; i < nb; i += n) {
             uint u = floatBitsToUint(p.score.v[uo + i]);
-            if ((u & hi) == thr) atomicAdd(hist[bank + ((u >> sh) & 255u)], 1u);
+            bool act = (u & hi) == thr;
+            uint b = (u >> sh) & 255u;
+            if (W64) {
+                if (act) atomicAdd(hist[bank + b], 1u);
+            } else {
+                // Scores cluster in a few exponents: combine identical bin updates within the warp first.
+                uint amask = subgroupBallot(act).x;
+                uint cnt = uint(bitCount(amask));
+                if (cnt < 8u) {
+                    if (act) atomicAdd(hist[bank + b], 1u);
+                } else {
+                    uint rem = amask;
+                    for (uint it = 0u; it < 4u && rem != 0u; it++) {
+                        uint leader = uint(findLSB(rem));
+                        uint lb = subgroupShuffle(b, leader);
+                        uint m = subgroupBallot(act && b == lb).x & rem;
+                        if (LANE == leader) atomicAdd(hist[bank + lb], uint(bitCount(m)));
+                        rem &= ~m;
+                    }
+                    if (rem != 0u && act && ((rem & (1u << LANE)) != 0u)) atomicAdd(hist[bank + b], 1u);
+                }
+            }
         }
         barrier();
         uint c = 0u;

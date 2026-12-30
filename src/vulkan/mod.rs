@@ -785,9 +785,9 @@ fn unusable(instance: &ash::Instance, pd: vk::PhysicalDevice) -> Option<String> 
         sg.required_subgroup_size_stages.contains(vk::ShaderStageFlags::COMPUTE)) {
         return Some(format!("subgroup size 32 or fixed size 64 is needed (it has {}-{})", sg.min_subgroup_size, sg.max_subgroup_size));
     }
-    let ops = vk::SubgroupFeatureFlags::ARITHMETIC | vk::SubgroupFeatureFlags::SHUFFLE;
+    let ops = vk::SubgroupFeatureFlags::ARITHMETIC | vk::SubgroupFeatureFlags::SHUFFLE | vk::SubgroupFeatureFlags::BALLOT;
     if !p11.subgroup_supported_operations.contains(ops) || !p11.subgroup_supported_stages.contains(vk::ShaderStageFlags::COMPUTE) {
-        return Some("subgroup arithmetic and shuffle in compute shaders are needed".into());
+        return Some("subgroup ballot, arithmetic and shuffle in compute shaders are needed".into());
     }
     let (mut f11, mut f12, mut f13) = Default::default();
     let mut f = features(&mut f11, &mut f12, &mut f13);

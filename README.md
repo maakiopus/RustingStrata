@@ -30,10 +30,10 @@ Host: AMD Ryzen 5 5600G, 38 GiB RAM, AMD Radeon RX 6700 XT 12 GB, RADV (Mesa 26.
 |---:|---:|---:|---:|---:|---:|
 | 10K | 16384 | 8192 | 1815 | 277 | — |
 | 32K | 36864 | 8192 | 1786 | 264 | 87.2 |
-| 100K | 131072 | 8192 | 1623 | 205 | 81.4 |
+| 100K | 131072 | 8192 | 1628 | 205 | 82.7 |
 | 256K | 262144 | 4096 | 1104 | 151 | — |
 
-> **Note:** Measurements use `STRATA_PLE_TILE=256`. Decode suffix uses `--spec-type suffix` on the benchmark's repeated text (100% acceptance); it is not representative of varied prose. No-draft decode is the real proxy: 100K rose from 30.6 to 81.4 tok/s (82.8 on a second run) after parallel PLE reads, direct GEMV block decode, unfused MoE down/combine, QSA score and decode-loop changes, plus host-mapped per-layer route history (removes 40 uncached BAR routing reads per token), one-shot Host copy, RDNA2 GQA decode grouping G=4, 512-thread `hc_write_norm` with one quantizer reciprocal per block, and two-block `qsa_score` latency hiding. Prefill varies about ±0.5% run to run; decode varies a few percent. The 256K row predates these changes.
+> **Note:** Measurements use `STRATA_PLE_TILE=256`. Decode suffix uses `--spec-type suffix` on the benchmark's repeated text (100% acceptance); it is not representative of varied prose. No-draft decode is the real proxy: 100K rose from 30.6 to 82.7 tok/s (84.4 with expert adaptation disabled) after parallel PLE reads, direct GEMV block decode, unfused MoE down/combine, QSA score and decode-loop changes, plus host-mapped per-layer route history (removes 40 uncached BAR routing reads per token), one-shot Host copy, RDNA2 GQA decode grouping G=4, 512-thread `hc_write_norm` with one quantizer reciprocal per block, two-block `qsa_score` latency hiding, and warp-aggregated QSA block-select histogram atomics. Prefill varies about ±0.5% run to run; decode varies a few percent. The 256K row predates these changes.
 
 Supported models: [Qwen3](docs/MODELS.md#qwen-models), [Qwen3-Next](docs/MODELS.md#qwen-models),
 [Qwen3.5/3.6](docs/MODELS.md#qwen-models), [Qwen3.8-Flash-Next](docs/MODELS.md#qwen-models),
