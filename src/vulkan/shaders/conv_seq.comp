@@ -1,10 +1,40 @@
 #version 460
 layout(local_size_x = 256) in;
 #include "common.glsl"
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer FV4 { vec4 v[]; };
 // Parallel over tokens for a chunk: y[t] = silu(conv over inputs t-kw+1 .. t), inputs before the chunk from state.
+// VEC4 (ch % 4 == 0 and kw == 4): four adjacent channels per invocation with 16-byte loads/stores and per-element
+// FMA order identical to the scalar path.
 layout(push_constant) uniform P { F32 qkv; F32 state; F32 w; F32 y; uint ch; uint kw; uint t; } p;
+layout(constant_id = 1) const bool VEC4 = false;
+layout(constant_id = 2) const bool WVEC = false;
 void main() {
-    uint i = gl_GlobalInvocationID.x, ch = p.ch, kw = p.kw;
+    uint ch = p.ch, kw = p.kw;
+    if (VEC4) {
+        uint q = gl_GlobalInvocationID.x, chq = ch / 4u;
+        if (q >= p.t * chq) return;
+        uint t = q / chq, c = (q - t * chq) * 4u;
+        FV4 qkv4 = FV4(uint64_t(p.qkv)), state4 = FV4(uint64_t(p.state)), w4 = FV4(uint64_t(p.w)), y4 = FV4(uint64_t(p.y));
+        vec4 wc[4];
+        if (WVEC) {
+            wc[0] = w4.v[c]; wc[1] = w4.v[c + 1u]; wc[2] = w4.v[c + 2u]; wc[3] = w4.v[c + 3u];
+        } else {
+            [[unroll]] for (uint k = 0; k < 4u; k++) {
+                wc[0][k] = p.w.v[c * 4u + k]; wc[1][k] = p.w.v[(c + 1u) * 4u + k];
+                wc[2][k] = p.w.v[(c + 2u) * 4u + k]; wc[3][k] = p.w.v[(c + 3u) * 4u + k];
+            }
+        }
+        precise vec4 acc = vec4(0.0);
+        [[unroll]] for (uint k = 0; k < 4u; k++) {
+            int s = int(t) - 3 + int(k);
+            vec4 xv = s < 0 ? state4.v[((uint(int(3 + s)) * ch + c) / 4u)] : qkv4.v[((uint(s) * ch + c) / 4u)];
+            vec4 wv = vec4(wc[0][k], wc[1][k], wc[2][k], wc[3][k]);
+            acc = fma(xv, wv, acc);
+        }
+        y4.v[(t * ch + c) / 4u] = vec4(silu(acc.x), silu(acc.y), silu(acc.z), silu(acc.w));
+        return;
+    }
+    uint i = gl_GlobalInvocationID.x;
     if (i >= p.t * ch) return;
     uint t = i / ch, c = i % ch;
     precise float acc = 0.0;

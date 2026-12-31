@@ -3694,11 +3694,11 @@ impl Backend for Vk {
     }
     fn delta_snap_stride(&self) -> usize { crate::gpu_model::SNAP_STRIDE }
     fn deltanet_strided(&self, y: u64, s: u64, beta: u64, g: u64, dt_bias: u64, a: u64, o: u64, nk: usize, nv: usize, interleave: bool, dk: usize, dv: usize, scale: f32, t: usize, ych: usize, snap: u64, nsnap: usize, snap_stride: usize) -> anyhow::Result<()> {
-        if t >= 16 && nsnap == 0 && dk == 128 && dv % 16 == 0 && ych % 4 == 0
+        if t >= 16 && nsnap == 0 && dk == 128 && dv % 32 == 0 && ych % 4 == 0
             && (self.0.wave64 || self.0.request_sg) && self.0.delta_sg >= 16
             && std::env::var_os("STRATA_VK_NO_DELTA_CHUNK").is_none()
         {
-            return self.run("deltanet_chunk", &[], [nv, dv / 16, 1], &[
+            return self.run("deltanet_chunk", &[], [nv, dv / 32, 1], &[
                 &y, &s, &beta, &g, &o, &dt_bias, &a,
                 &(nk as u32), &(nv as u32), &(interleave as u32), &(dv as u32), &scale, &(t as u32), &(ych as u32),
             ]);
@@ -3716,7 +3716,12 @@ impl Backend for Vk {
         for t0 in (0..t).step_by(step) {
             let (m, off) = (step.min(t - t0), 4 * (t0 * ch) as u64);
             let (sn, ns) = if t0 == 0 { (snap, nsnap) } else { (0, 0) };
-            self.run("conv_seq", &[], [(m * ch).div_ceil(256), 1, 1], &[&(qkv + off), &state, &w, &(y + off), &(ch as u32), &(kw as u32), &(m as u32)])?;
+            let qa = qkv + off;
+            let ya = y + off;
+            let vec = ch % 4 == 0 && kw == 4 && qa % 16 == 0 && state % 16 == 0 && ya % 16 == 0;
+            let wvec = vec && w % 16 == 0;
+            let groups = if vec { (m * (ch / 4)).div_ceil(256) } else { (m * ch).div_ceil(256) };
+            self.run("conv_seq", &[0, vec as u32, wvec as u32], [groups, 1, 1], &[&qa, &state, &w, &ya, &(ch as u32), &(kw as u32), &(m as u32)])?;
             self.run("conv_state", &[], [ch.div_ceil(256), 1, 1], &[&(qkv + off), &state, &sn, &(ch as u32), &(kw as u32), &(m as u32), &(ns as u32)])?;
         }
         Ok(())
@@ -3905,7 +3910,10 @@ impl Backend for Vk {
         let at = |a: u64, per: usize, t0: usize| if a == 0 { 0 } else { a + 4 * (t0 * per) as u64 };
         for t0 in (0..t).step_by(step) {
             let m = step.min(t - t0);
-            self.run("moe_combine_seq", &[], [(m * n).div_ceil(256), 1, 1], &[&at(x, n, t0), &ye, &at(wts, k, t0), &at(inv, k, t0), &at(sh, n, t0), &at(sg, 1, t0),
+            let (xa, sha) = (at(x, n, t0), at(sh, n, t0));
+            let vec = n % 4 == 0 && xa % 16 == 0 && ye % 16 == 0 && (sha == 0 || sha % 16 == 0);
+            let groups = if vec { (m * (n / 4)).div_ceil(256) } else { (m * n).div_ceil(256) };
+            self.run("moe_combine_seq", &[0, vec as u32], [groups, 1, 1], &[&xa, &ye, &at(wts, k, t0), &at(inv, k, t0), &sha, &at(sg, 1, t0),
                 &(k as u32), &(n as u32), &(m as u32)])?;
         }
         Ok(())
@@ -5797,7 +5805,7 @@ mod tests {
                 &y_b.addr(), &s_ref.addr(), &beta_b.addr(), &g_b.addr(), &or_a, &0u64, &dtb_a, &ga_a, &0u64,
                 &(nk as u32), &(nv as u32), &(ilv as u32), &(dk as u32), &(dv as u32), &scale, &(t as u32), &(ych as u32), &0u32,
             ]).unwrap();
-            vk.run("deltanet_chunk", &[], [nv, dv / 16, 1], &[
+            vk.run("deltanet_chunk", &[], [nv, dv / 32, 1], &[
                 &y_b.addr(), &s_got.addr(), &beta_b.addr(), &g_b.addr(), &og_a, &dtb_a, &ga_a,
                 &(nk as u32), &(nv as u32), &(ilv as u32), &(dv as u32), &scale, &(t as u32), &(ych as u32),
             ]).unwrap();

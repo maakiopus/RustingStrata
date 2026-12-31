@@ -53,11 +53,11 @@ file and each token touches 16 cold rows). `STRATA_PLE_TILE=256` shrinks the pre
 chunk 8192, keeping 4880 instead of 4136 experts resident at 131072 context.
 
 On an RX 6700 XT (gfx1031, RADV, Mesa 26.3.3) with Qwen4 Swift IQ3_XXS and `STRATA_VK_QSA_GATHER=4096`:
-10K suffix-draft prompt 1815 tok/s prefill and 277 tok/s verify decode (older build); 32K 1881 prefill, 271 suffix
-verify and 95.2 no-draft decode; 100K at context 131072 1746–1752 prefill, 245 suffix verify and 88.5–90.7 no-draft
-decode with `--chunk 4096 --vram-margin 256 STRATA_ADAPT_EVERY=0` (64/64 suffix drafts accepted on repeated
-benchmark text, 5680 resident experts, no cache swaps). No-draft decode at 100K rose from 30.6 tok/s with serial
-PLE reads to 88.5–90.7 tok/s. Decode changes include unfused MoE down/combine (`STRATA_VK_FUSE_DOWN=0` default on
+10K suffix-draft prompt 1815 tok/s prefill and 277 tok/s verify decode (older build); 32K 1974–1977 prefill, 279
+suffix verify and 95.4 no-draft decode; 100K at context 131072 1825–1834 prefill, 250 suffix verify and 88.2–91.1
+no-draft decode with `--chunk 4096 --vram-margin 256 STRATA_ADAPT_EVERY=0` (64/64 suffix drafts accepted on repeated
+benchmark text, 5408–5680 resident experts, no cache swaps). No-draft decode at 100K rose from 30.6 tok/s with serial
+PLE reads to 88.2–91.1 tok/s. Decode changes include unfused MoE down/combine (`STRATA_VK_FUSE_DOWN=0` default on
 RDNA2), 8-superblock unrolling for single-token `gemv_q`, a 512-workgroup target for one-token `moe_gemv_q`,
 two-chunk IQ staging (`qw2`) in `gemmi_r2`, per-layer VRAM routing history copied to host-mapped memory at the end of
 a forward (removing 40 uncached BAR route reads per token), RDNA2 decode attention at GQA group G=4, 512-thread
@@ -67,8 +67,10 @@ selection chain (five launches, custom `STRATA_VK_QSA_SLICES` slice count, `STRA
 gains four-way score prefetch, early stop on a unique boundary bin, and the sliding-window block range), and
 qkv+gate `gemvq2` pairing. Prefill changes include direct L1/L2 pool loads in `qsa_score_s`, late V loads and no
 guard branches in `attn_prefill_gather`, two-FMA `scale_add` and no `precise` in `gemmi_r2`, unrolled K loop in
-`gemm_f_r2`, fused `hc_norm_all`/`hc_mix_norm_q` with per-token RMSNorm scales, and deferred FFN `hc_write` into the
-next `hc_read`. Isolated qsa score+select at 25600 blocks dropped 64 to 25 us per layer. Attention trace time for
+`gemm_f_r2`, fused `hc_norm_all`/`hc_mix_norm_q` with per-token RMSNorm scales, deferred FFN `hc_write` into the
+next `hc_read`, parallel per-block `hc_norm_all` scale divisions, vectorized `conv_seq`/`moe_combine_seq`/
+`hc_mix_norm_q`, 32-row 8-lane `deltanet_chunk`, and single-load n=128 `l2_norm`/`norm_gate` paths. Isolated qsa
+score+select at 25600 blocks dropped 64 to 25 us per layer. Attention trace time for
 10K dropped from 2.149 to 1.029 s (-52%). Run-to-run prefill variance on this box is about ±0.5% (decode a few %).
 The HIP backend also enables its RDNA2 int8 prefill and wave32 QSA gather by default on gfx1030..gfx1032; see
 [HIP.md](HIP.md).

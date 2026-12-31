@@ -5,6 +5,13 @@ layout(local_size_x = 128) in;
 layout(push_constant) uniform P { F32 x; uint n; uint per; uint stride; float eps; } p;
 void main() {
     uint r = gl_WorkGroupID.x, xo = r / p.per * p.stride + r % p.per * p.n;
+    if (p.n == 128u) {
+        uint i = gl_LocalInvocationID.x;
+        float a = p.x.v[xo + i];
+        float sc = fdiv(1.0, max(sqrt_(block_sum(a * a)), p.eps));
+        p.x.v[xo + i] = a * sc;
+        return;
+    }
     float s = 0.0;
     for (uint i = gl_LocalInvocationID.x; i < p.n; i += 128) s += p.x.v[xo + i] * p.x.v[xo + i];
     float sc = fdiv(1.0, max(sqrt_(block_sum(s)), p.eps));

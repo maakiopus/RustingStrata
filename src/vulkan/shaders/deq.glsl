@@ -95,6 +95,7 @@ int sgn(uint g, uint sg, uint j) { int v = int((g >> (8 * (j & 3))) & 255); retu
 
 layout(buffer_reference, std430, buffer_reference_align = 8) buffer U32x2 { uvec2 v[]; };
 layout(buffer_reference, std430, buffer_reference_align = 16) buffer U32x4 { uvec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer DEQ4 { vec4 v[]; };
 // Q4_K, Q5_K and IQ4_XS blocks (144, 176, 136 bytes) and every field ld8 reads in them are 8-aligned; Q2_K's (84) and NVFP4's (36) 4-aligned.
 const bool A8 = T == 12 || T == 13 || T == 23;
 const bool A4 = T == 10 || T == 3 || T == 7 || T == 40 || T == 43;  // and Q4_1, Q5_1, NVFP4, F8_E4M3 (20, 24, 36, 4n)
@@ -631,6 +632,18 @@ void tq_points(U8 w, uint o, uint K, uint t, out uint pa, out uint pb) {
     }
     uint x = (s & 0x7FFFu) * 0x9E3779B1u;
     pa = x >> 21; pb = (x >> 10) & 2047u;
+}
+
+// F32 variant for the prefill GEMM: two 16-byte loads when the block offset is 16-byte aligned (all real GEMM shapes).
+void deq8_f32v(U8 w, uint b, uint sub, out float o[8]) {
+    uint64_t a = uint64_t(w) + b;
+    if ((a & 15ul) == 0ul) {
+        vec4 v0 = DEQ4(a).v[2 * sub], v1 = DEQ4(a).v[2 * sub + 1u];
+        o[0] = v0.x; o[1] = v0.y; o[2] = v0.z; o[3] = v0.w;
+        o[4] = v1.x; o[5] = v1.y; o[6] = v1.z; o[7] = v1.w;
+    } else {
+        [[unroll]] for (uint i = 0; i < 8; i++) o[i] = F32(a).v[8 * sub + i];
+    }
 }
 
 // Values [8 sub, 8 sub + 8) of the super-block at byte b (deq8<T> in kernels.cu; d * q - m is the same float).

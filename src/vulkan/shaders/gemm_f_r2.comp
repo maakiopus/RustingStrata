@@ -30,7 +30,9 @@ uint h2(float a, float b) { return packFloat2x16(f16vec2(a, b)); }
 void ldw_part(U8 wt, uint n0, uint kb, uint r, uint j, out uint wv[4]) {
     uint sb = kb >> 2u, part = kb & 3u;
     float v[8] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
-    if (n0 + r < p.rows) deq8(wt, (n0 + r) * rowb(p.nk * 64u) + sb * SBB, part * 8u + j, v);
+    if (T == 0) {
+        if (n0 + r < p.rows) deq8_f32v(wt, (n0 + r) * rowb(p.nk * 64u) + sb * SBB, part * 8u + j, v);
+    } else if (n0 + r < p.rows) deq8(wt, (n0 + r) * rowb(p.nk * 64u) + sb * SBB, part * 8u + j, v);
     [[unroll]] for (uint e = 0u; e < 4u; e++) wv[e] = h2(v[2u * e], v[2u * e + 1u]);
 }
 

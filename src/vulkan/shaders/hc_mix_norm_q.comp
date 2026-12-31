@@ -4,6 +4,7 @@
 // Same arithmetic as hc_norm_all (`v * sc * w`) then hc_mix_q.
 layout(local_size_x = 32) in;
 #include "common.glsl"
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer FV4 { vec4 v[]; };
 layout(push_constant) uniform P { F32 r; F32 w; F32 sc; F32 g; F32 out_; U32 xq; uint n; uint hc; } p;
 
 void main() {
@@ -16,19 +17,26 @@ void main() {
     float v[8], mx = 0.0;
     [[unroll]] for (uint j = 0u; j < 8u; j++) v[j] = 0.0;
     if (live) {
+        FV4 r4 = FV4(uint64_t(p.r)), w4 = FV4(uint64_t(p.w)), g4 = FV4(uint64_t(p.g)), o4 = FV4(uint64_t(p.out_));
         for (uint s = 0u; s < p.hc; s++) {
             uint off = b + s * p.n;
             float sc = p.sc.v[t * p.hc + s];
             uint wo = s * p.n + i;
+            vec4 ra = r4.v[off >> 2u], rb = r4.v[(off >> 2u) + 1u];
+            vec4 wa = w4.v[wo >> 2u], wb = w4.v[(wo >> 2u) + 1u];
+            vec4 ga = g4.v[off >> 2u], gb = g4.v[(off >> 2u) + 1u];
+            float rv[8] = float[8](ra.x, ra.y, ra.z, ra.w, rb.x, rb.y, rb.z, rb.w);
+            float wv[8] = float[8](wa.x, wa.y, wa.z, wa.w, wb.x, wb.y, wb.z, wb.w);
+            float gv[8] = float[8](ga.x, ga.y, ga.z, ga.w, gb.x, gb.y, gb.z, gb.w);
             [[unroll]] for (uint j = 0u; j < 8u; j++) {
-                float ov = p.r.v[off + j] * sc * p.w.v[wo + j];
-                v[j] += fdiv(ov * sigmoid(p.g.v[off + j]), float(p.hc));
+                float ov = rv[j] * sc * wv[j];
+                v[j] += fdiv(ov * sigmoid(gv[j]), float(p.hc));
             }
         }
-        [[unroll]] for (uint j = 0u; j < 8u; j++) {
-            p.out_.v[t * p.n + i + j] = v[j];
-            mx = max(mx, abs(v[j]));
-        }
+        [[unroll]] for (uint j = 0u; j < 8u; j++) mx = max(mx, abs(v[j]));
+        uint oo = (t * p.n + i) >> 2u;
+        o4.v[oo] = vec4(v[0], v[1], v[2], v[3]);
+        o4.v[oo + 1u] = vec4(v[4], v[5], v[6], v[7]);
     }
     if (uint64_t(p.xq) == 0ul) return;
     mx = max(mx, subgroupShuffleXor(mx, 1u));

@@ -12,6 +12,9 @@ layout(constant_id = 3) const uint Q8 = 0;
 layout(push_constant) uniform P { F32 r; F32 out_; F32 inj; F32 w; F32 xn; uint n; uint clear; float eps; U32 xq; F32 sc; } p;
 shared float s_gc[4];
 shared float s_red[4][8];
+shared float s_mx[8u * 32u];
+shared float s_d[8u * 32u];
+shared float s_id[8u * 32u];
 
 int shfl_i(int v, uint src) { return W64 ? subgroupShuffle(v, (gl_SubgroupInvocationID & ~31u) | src) : subgroupShuffle(v, src); }
 float shfl_f(float v, uint src) { return W64 ? subgroupShuffle(v, (gl_SubgroupInvocationID & ~31u) | src) : subgroupShuffle(v, src); }
@@ -69,19 +72,34 @@ void main() {
     if (Q8 != 0u) {
         uint cols = HC * n, row_words = (cols + cols / 8u + cols / 4u) / 4u, base = t * row_words;
         U32 qb = U32(uint64_t(p.xq));
+        uint wb = lw * 32u;
+        // Max of each 32-value block first; then all HC*NK blocks' double divisions run in parallel across the
+        // warp's lanes (one warp instruction pair instead of one per block), keeping exactly the same scale bits.
+        [[unroll]] for (uint c = 0u; c < HC; c++) [[unroll]] for (uint k = 0u; k < NK; k++) {
+            float mx = warp_max(abs(v[c][k]));
+            if (lane == 0u) s_mx[wb + c * NK + k] = mx;
+        }
+        barrier();
+        float d = 0.0, id = 0.0;
+        if (lane < HC * NK) {
+            float mx = s_mx[wb + lane];
+            d = rcp_d(mx, 127.0);
+            id = mx > 0.0 ? rcp_d(127.0, mx) : 0.0;
+        }
+        s_d[wb + lane] = d;
+        s_id[wb + lane] = id;
+        barrier();
         [[unroll]] for (uint c = 0u; c < HC; c++) [[unroll]] for (uint k = 0u; k < NK; k++) {
             float ov = v[c][k];
-            float mx = warp_max(abs(ov)), d = 0.0, id = 0.0;
-            if (lane == 0u) { d = rcp_d(mx, 127.0); id = mx > 0.0 ? rcp_d(127.0, mx) : 0.0; }
-            d = shfl_f(d, 0u); id = shfl_f(id, 0u);
-            int q = int(roundEven(ov * id));
+            float dc = s_d[wb + c * NK + k], idc = s_id[wb + c * NK + k];
+            int q = int(roundEven(ov * idc));
             uint gbase = c * n + lw * 32u + k * 256u;
-            if (lane == 0u) qb.v[base + cols / 4u + gbase / 32u] = floatBitsToUint(d);
+            if (lane == 0u) qb.v[base + cols / 4u + gbase / 32u] = floatBitsToUint(dc);
             int qs = q;
             qs += subgroupShuffleXor(qs, 1); qs += subgroupShuffleXor(qs, 2);
             qs += subgroupShuffleXor(qs, 4); qs += subgroupShuffleXor(qs, 8);
             if (lane == 0u || lane == 16u)
-                qb.v[base + cols / 4u + cols / 32u + gbase / 16u + (lane >> 4u)] = floatBitsToUint(d * float(qs));
+                qb.v[base + cols / 4u + cols / 32u + gbase / 16u + (lane >> 4u)] = floatBitsToUint(dc * float(qs));
             uint lb = lane & ~3u;
             int q0 = shfl_i(q, lb), q1 = shfl_i(q, lb + 1u), q2 = shfl_i(q, lb + 2u), q3 = shfl_i(q, lb + 3u);
             if ((lane & 3u) == 0u) qb.v[base + (gbase + lane) / 4u] = pack4(q0, q1, q2, q3);

@@ -53,11 +53,13 @@ void main() {
         topk(p.p, t * p.n, p.n, p.k, p.extra_scale, lane, id, w, p.sigmoid);
         route_store(t, lane, id, w, kt, mbx);
     }
-    if (mbx) memoryBarrierBuffer();
-    barrier();
     if (!mbx) return;
+    barrier();  // shared `miss` from the routing warp
     if (miss) {
         // Only a missed layer needs its routing in the host mailbox; a hit layer raises the skip flag alone.
+        // A hit layer needs no device memory fence: the GPU consumers are ordered by the command-buffer barrier.
+        memoryBarrierBuffer();
+        barrier();
         for (uint i = gl_LocalInvocationID.x; i < kt; i += 256u) {
             p.mb.v[32 + i] = uint(p.ids.v[i]);
             p.mb.v[32 + kt + i] = floatBitsToUint(p.wts.v[i]);
