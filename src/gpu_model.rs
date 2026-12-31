@@ -1899,7 +1899,8 @@ impl<'a> GpuModel<'a> {
                     } else { None },
                 }
             } else {
-                let qsa_layer = qsa_on && il < c.n_layer && m.w.layer(il, "indexer.k_proj.weight").is_ok();
+                let qsa_layer = qsa_on && m.w.layer(il, "indexer.k_proj.weight").is_ok()
+                    && (il < c.n_layer || il == c.n_layer && mtp);
                 // The MTP head's layer keeps its cache in VRAM (see `mtp_forward`): its verify rows decode on the GPU.
                 let head = il >= c.n_layer;
                 // The CPU attention runs only for a dense layer on the host: not a sparse one, no sinks and no window
@@ -2346,7 +2347,8 @@ impl<'a> GpuModel<'a> {
         // backends that over-reserves a few MB.
         let post_arena = if floor_on {
             let (qsa, qsa_bufs) = if qsa_on {
-                (qsa_reserve + 4 * QSA_ROWS.max(TMAX) * (ctx / QSA_POOL) + 2 * ns * 4 * c.n_layer * QSA_RING, 3 + 2 * ns)
+                let ring_layers = c.n_layer + usize::from(mtp);
+                (qsa_reserve + 4 * QSA_ROWS.max(TMAX) * (ctx / QSA_POOL) + 2 * ns * 4 * ring_layers * QSA_RING, 3 + 2 * ns)
             } else { (0, 0) };
             let saved_bytes: usize = if ns == 1 { saved_lens(&layers).map(|(c, s)| c + s).sum() } else { 0 };
             qsa + saved_bytes + lazy_scratch(c, auto_cap) + ((qsa_bufs + 2 + 6) << 21)
@@ -2486,7 +2488,8 @@ impl<'a> GpuModel<'a> {
             let rows = pf_rows.next_multiple_of(64);
             // Decode reads cell-list rows 0 .. TMAX; a prefill chunk (STRATA_QSA_GATHER) writes one row a token, so the
             let sel_rows = TMAX.max(pf_rows);
-            let per = |_| gpu.zeros::<f32>(c.n_layer * QSA_RING);
+            let ring_layers = c.n_layer + usize::from(mtp);
+            let per = |_| gpu.zeros::<f32>(ring_layers * QSA_RING);
             Some(QsaBufs { stats: std::env::var("STRATA_QSA_STATS").is_ok_and(|v| v == "1").then(prefill::GatherStats::default),
                 ring: (0..ns).map(per).collect::<anyhow::Result<_>>()?, saved: (0..ns).map(per).collect::<anyhow::Result<_>>()?, score: gpu.zeros::<f32>(QSA_ROWS.max(TMAX) * nbs)?,
                            sel: gpu.zeros::<i32>(sel_rows * sst)?, mask: gpu.zeros::<u32>((rows * mw).max(1))?, top, nbs, sst, mw })
@@ -7203,6 +7206,12 @@ impl<'a> GpuModel<'a> {
                             self.paged_table_for(pl, &attended, n_kv)?;
                             g.kv_store_paged(p("k"), p("v"), pool_k, pool_v, table, kv, nt, step, hd, page_size)?;
                         }
+                        // Keep the draft head's QSA indexer pool in step with the accepted rows its KV-only run adds.
+                        if let (Some(a), Some(b)) = (qsa, &self.qsa) {
+                            mv(&a.kp, "h", ne, "ik", QSA_D)?;
+                            g.qsa_pool(p("ik"), b.ring[self.cur].addr() + a.ring, a.pool[self.cur].addr(), a.kn.ptr,
+                                       step, nt, c.n_rot, c.rope_base, eps, kd)?;
+                        }
                         return Ok(0);
                     }
                     let (sel, sst) = match (qsa, &self.qsa) {
@@ -7213,7 +7222,10 @@ impl<'a> GpuModel<'a> {
                             // An image row's query turns by its M-RoPE positions, as in attention.
                             match (self.mrope, c.mrope_sections) {
                                 (true, Some(sec)) => g.rope_mrope(p("iqn"), QSA_D, nt * QSA_H, QSA_H, c.n_rot, self.mrope_buf.addr(), c.rope_base, sec)?,
-                                _ => g.rope_neox(p("iqn"), QSA_D, nt * QSA_H, QSA_H, c.n_rot, if self.mrope { self.mrope_buf.addr() } else { rope }, c.rope_base)?,
+                                // The draft head's own positions (step), not the target's rope_buf: the head runs at
+                                // its own KV position count, which is behind/away from the last target forward.
+                                _ => g.rope_neox(p("iqn"), QSA_D, nt * QSA_H, QSA_H, c.n_rot,
+                                                 if il >= c.n_layer { step } else if self.mrope { self.mrope_buf.addr() } else { rope }, c.rope_base)?,
                             }
                             g.qsa_select(p("iqn"), a.pool[self.cur].addr(), b.score.addr(), b.sel.addr(), 0, step, 0, nt, b.nbs, b.top, b.sst, 0, kw, il < c.n_layer && self.qsa_par(nt))?;
                             (b.sel.addr(), b.sst)
