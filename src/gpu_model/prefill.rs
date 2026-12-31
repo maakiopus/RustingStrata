@@ -130,7 +130,7 @@ fn adjust_cpu_frac(frac: f64, cpu: std::time::Duration, gpu: std::time::Duration
 /// Float offsets into the scratch slab (each region holds `chunk` rows). Mixer and FFN regions alias, and so do the
 /// hyper-connection read and PLE temporaries (`xn` .. `pv`), which run outside both.
 struct Lay { h: usize, a: usize, b: usize, c: usize, d: usize, e: usize, rl: usize, wts: usize, ge: usize, ye: usize, shg: usize, shy: usize, sg: usize, hr: usize,
-             xn: usize, lo: usize, hg: usize, pk: usize, pq: usize, pg: usize, pn: usize, pv: usize, inj: usize, mix: usize, mo: usize, emb: usize }
+             xn: usize, lo: usize, hg: usize, pk: usize, pq: usize, pg: usize, pn: usize, pv: usize, inj: usize, mix: usize, mo: usize, emb: usize, hsc: usize }
 
 pub(super) struct Scratch {
     pub chunk: usize,
@@ -193,7 +193,7 @@ fn plan_with(m: &Model, chunk: usize, ple_rows: usize) -> Plan {
     // A dense file's hr also holds the rotated attention and ssm_out inputs, which can be wider than n_embd.
     let hw = ne.max(c.n_head * c.head_dim).max(c.ssm_d_inner);
     let hr = if c.hadamard.as_ref().is_some_and(|r| r.dense) { total += hw * chunk; total - hw * chunk } else { hr };
-    let (mut xn, mut lo, mut hg, mut pk, mut pq, mut pg, mut pn, mut pv, mut inj, mut mix, mut mo, mut emb) = Default::default();
+    let (mut xn, mut lo, mut hg, mut pk, mut pq, mut pg, mut pn, mut pv, mut inj, mut mix, mut mo, mut emb, mut hsc) = (0usize, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
     // STRATA_PLE_TILE=N: the PLE temporaries (`pk pq pg pn pv`) hold N rows of a slice, not the whole chunk, so the
     // shared region they alias is sized by the mixer/FFN or by the PLE slice, whichever is larger. 0 = off.
     if c.hc_n > 0 {
@@ -206,6 +206,7 @@ fn plan_with(m: &Model, chunk: usize, ple_rows: usize) -> Plan {
         at = at.max(total);
         let mut take = |n: usize| { let o = at; at += n * chunk; o };
         (inj, mix, mo, emb) = (take(c.hc_n), take(ne), take(ne), take(ne));
+        hsc = take(c.hc_n);
         total = at;
     } else if c.mhc_streams > 0 {
         let md = c.mhc_streams * ne;
@@ -224,7 +225,7 @@ fn plan_with(m: &Model, chunk: usize, ple_rows: usize) -> Plan {
     let stage_off = 4 * total.next_multiple_of(64);
     if groups > STAGE_GROUPS { total = (stage_off + (groups - STAGE_GROUPS) * sec).div_ceil(4); }
     Plan {
-        lay: Lay { h, a, b, c: c2, d, e, rl, wts, ge, ye, shg, shy, sg, hr, xn, lo, hg, pk, pq, pg, pn, pv, inj, mix, mo, emb },
+        lay: Lay { h, a, b, c: c2, d, e, rl, wts, ge, ye, shg, shy, sg, hr, xn, lo, hg, pk, pq, pg, pn, pv, inj, mix, mo, emb, hsc },
         total, ple_rows,
         feat: if c.eagle3.is_some() { 3 * ne * chunk } else { 0 },
         dflash_feat: c.dflash.as_ref().map_or(0, |dc| dc.target_layer_ids.len() * ne * chunk),
@@ -966,7 +967,7 @@ impl GpuModel<'_> {
         let (x, h) = (at(0), at(l.h));
         let ple_rows = pf.ple_rows;
         let ha = HcAt { xn: at(l.xn), xnq: 0, lo: at(l.lo), hg: at(l.hg), inj: at(l.inj), h, hq: 0, emb: at(l.emb), pk: at(l.pk), pq: at(l.pq), pg: at(l.pg),
-                        pn: at(l.pn), pv: at(l.pv), gemm: true };
+                        pn: at(l.pn), pv: at(l.pv), hsc: at(l.hsc), gemm: true };
         let (dk, nk, nv) = (c.ssm_d_state, c.ssm_n_group, c.ssm_dt_rank);
         let (dv, channels) = (c.ssm_dv(), c.ssm_d_inner + 2 * nk * dk);
         let (hd, nh, nkv) = (c.head_dim, c.n_head, c.n_head_kv);
@@ -1047,6 +1048,8 @@ impl GpuModel<'_> {
             Ok(marks)
         };
         self.prefetch_first_stream_layer(self.first)?;
+        let can_hc_defer = c.hc_n > 0 && self.dflash.is_none() && self.mtp.as_ref().is_none_or(|mh| mh.eagle.is_none());
+        let mut pending_hc: Option<(u64, bool)> = None;
         for (il, ly) in self.layers.iter().enumerate().map(|(i, ly)| (self.first + i, ly)).chain(mtp.map(|mh| (c.n_layer, &mh.layer))) {
             let dense = file_dense.filter(|_| il < c.n_layer);
             let hm = if dense.is_some() { at(l.hr) } else { h };
@@ -1158,7 +1161,7 @@ impl GpuModel<'_> {
             } else {
                 match (&ly.attn_norm, &ly.hc) {
                     (Some(an), _) => g.rms_norm(x, ne, an.ptr, h, ne, ne, t, eps)?,
-                    (None, Some(hr)) => self.hc_read(&hr[0], x, t, &ha, None)?,
+                    (None, Some(hr)) => self.hc_read(&hr[0], x, t, &ha, pending_hc.take())?,
                     _ => unreachable!(),
                 }
             }
@@ -1427,10 +1430,7 @@ impl GpuModel<'_> {
             } else {
                 match (&ly.post_norm, &ly.hc) {
                     (Some(pn), _) => g.rms_norm(x, ne, pn.ptr, h, ne, ne, t, eps)?,
-                    (None, Some(hr)) => {
-                        g.hc_write(x, mx, at(l.inj), ne, c.hc_n, t, false)?;
-                        self.hc_read(&hr[1], x, t, &ha, None)?;
-                    }
+                    (None, Some(hr)) => self.hc_read(&hr[1], x, t, &ha, Some((mx, false)))?,
                     _ => unreachable!(),
                 }
             }
@@ -1452,7 +1452,11 @@ impl GpuModel<'_> {
                         }
                     } else if ly.hc.is_some() {
                         g.gemm_dense(down, t, at(l.ge), c.n_ff, at(l.mo), ne, 0)?;
-                        g.hc_write(x, at(l.mo), at(l.inj), ne, c.hc_n, t, false)?;
+                        let cvec_here = { #[cfg(feature = "cvec")] { self.cvec.as_ref().is_some_and(|cv| cv.covers(il)) } #[cfg(not(feature = "cvec"))] { false } };
+                        let can_defer = can_hc_defer && !trace && !cvec_here && il + 1 < c.n_layer
+                            && self.layers.get(il + 1 - self.first).is_some_and(|n| n.hc.is_some() && n.attn_norm.is_none() && n.ple.is_none() && n.mhc.is_none());
+                        if can_defer { pending_hc = Some((at(l.mo), false)); }
+                        else { g.hc_write(x, at(l.mo), at(l.inj), ne, c.hc_n, t, false)?; }
                     } else {
                         g.gemm_dense(down, t, at(l.ge), c.n_ff, x, ne, 2 | bf)?;
                     }
@@ -1776,7 +1780,13 @@ impl GpuModel<'_> {
                         }
                     }
                     g.moe_combine_seq(fx, at(l.ye), at(l.wts), pf.ints.addr() + 4 * (2 * n * k) as u64, k, sh, sg, ne, t)?;
-                    if ly.hc.is_some() { g.hc_write(x, fx, at(l.inj), ne, c.hc_n, t, true)?; }
+                    if ly.hc.is_some() {
+                        let cvec_here = { #[cfg(feature = "cvec")] { self.cvec.as_ref().is_some_and(|cv| cv.covers(il)) } #[cfg(not(feature = "cvec"))] { false } };
+                        let can_defer = can_hc_defer && !trace && !cvec_here && il + 1 < c.n_layer
+                            && self.layers.get(il + 1 - self.first).is_some_and(|n| n.hc.is_some() && n.attn_norm.is_none() && n.ple.is_none() && n.mhc.is_none());
+                        if can_defer { pending_hc = Some((fx, true)); }
+                        else { g.hc_write(x, fx, at(l.inj), ne, c.hc_n, t, true)?; }
+                    }
                 }
             }
             #[cfg(feature = "cvec")]

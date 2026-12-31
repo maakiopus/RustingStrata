@@ -22,11 +22,11 @@ shared uint xq[2 * XM * PXC], wq[2 * 64 * PXC];
 shared float xd[2][XM][2], xsum[2][XM][4], wsc[2][64][4], wmn[2][64][4];
 const int I2F_BIAS = 0x4B400000;
 float i2f_small(int bc) { return intBitsToFloat(bc) - 12582912.0; }
-void scale_add(inout precise float acc, int bc, float dx, float dw, float sx, float mw) {
-    precise float s = dx * dw;
+void scale_add(inout float acc, int bc, float dx, float dw, float sx, float mw) {
+    float s = dx * dw;
     if (MIN) {
-        precise float f = fma(i2f_small(bc), s, -(sx * mw));
-        acc = acc + f;
+        acc = fma(i2f_small(bc), s, acc);
+        acc = fma(-sx, mw, acc);
     } else {
         acc = fma(i2f_small(bc), s, acc);
     }
@@ -68,7 +68,7 @@ void main() {
     bool wdec = tid < 256;  // the first 256 invocations decode W: 16 weights of row wr each
     uint wr = (tid >> 2) & 63, wi = tid & 3;
     bool wok = wdec && n0 + wr < p.rows;
-    precise float acc[4][4];
+    float acc[4][4];
     [[unroll]] for (uint i = 0; i < 4; i++) [[unroll]] for (uint j = 0; j < 4; j++) acc[i][j] = 0.0;
     uvec4 wv; float d, m;
     ldw(wt, wr, wi, wok, n0, 0, wv, d, m);

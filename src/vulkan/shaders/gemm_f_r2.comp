@@ -95,7 +95,7 @@ void main() {
             barrier();
 
             if (ty * 4u < sub_cnt) {
-                [[dont_unroll]] for (uint k = 0u; k < BK / 2u; k++) {
+                [[unroll]] for (uint k = 0u; k < BK / 2u; k++) {
 #ifdef NO_FP16
                     vec2 xv[4], wf[4];
                     [[unroll]] for (uint i = 0u; i < 4u; i++) xv[i] = unpackHalf2x16(xh[(ty * 4u + i) * PW + k]);

@@ -3,14 +3,14 @@ layout(local_size_x = 256) in;
 #include "common.glsl"
 layout(buffer_reference, std430, buffer_reference_align = 16) buffer FV4 { vec4 v[]; };
 // QSA block scores for prefill chunks, as qsa_score_s in kernels.cu: workgroup (x, y), 8 warps score one 4-row
-// group each (32 rows a workgroup), for blocks x, x + gx, ...; a block's 512 B pool row is staged once in shared
-// memory and all 8 warps reuse it while their 4 rows x 4 heads stay in registers. 32 lane partials of 4 rows x 4
+// group each (32 rows a workgroup), for blocks x, x + gx, ...; each warp keeps its 4 rows x 4 heads in registers
+// and reads the block's pool row directly (L1/L2 shared by the workgroup's warps, no per-block barrier). Full
+// 32-row groups have a branch-free loop; partial chunks keep the guarded path. 32 lane partials of 4 rows x 4
 // heads are summed by one warp_sum_scatter (16 shuffles). Bit-identical scores to qsa_score (same dot, warp_sum
 // pairing order 16,8,..,1, head sum order and scale).
 layout(push_constant) uniform P { F32 q; F32 pool; F32 score; I32 step; int r0; uint rows; uint nbs; uint top; } p;
 const float INV_SQRT128 = 0.08838834764831845;
 const uint QR = 32u;
-shared vec4 sk[2 * 32];
 
 float shfl32(float v, uint src) { return W64 ? subgroupShuffle(v, (gl_SubgroupInvocationID & ~31u) | src) : subgroupShuffle(v, src); }
 
@@ -21,28 +21,60 @@ void main() {
     FV4 q4 = FV4(uint64_t(p.q));
     FV4 pool4 = FV4(uint64_t(p.pool));
     uint nw = n > w * 4u ? min(4u, n - w * 4u) : 0u;
+    uint x0 = gl_WorkGroupID.x, gx = gl_NumWorkGroups.x;
+    if (x0 >= nmax) return;
+    if (n == QR && nw == 4u) {
+        vec4 qv[16];
+        [[unroll]] for (uint i = 0u; i < 16u; i++) {
+            uint j = i >> 2u, h = i & 3u;
+            qv[i] = q4.v[(r1 + w * 4u + j) * 128u + h * 32u + lane];
+        }
+        for (uint b = x0; b < nmax; b += gx) {
+            vec4 k = pool4.v[b * 32u + lane];
+            float pv[16];
+            [[unroll]] for (uint i = 0u; i < 16u; i++) pv[i] = dot(qv[i], k);
+            [[unroll]] for (uint i = 0u; i < 8u; i++) {
+                bool hi = (lane & 16u) != 0u;
+                float vi = pv[i], vs = pv[i + 8u];
+                pv[i] = (hi ? vs : vi) + subgroupShuffleXor(hi ? vi : vs, 16u);
+            }
+            [[unroll]] for (uint i = 0u; i < 4u; i++) {
+                bool hi = (lane & 8u) != 0u;
+                float vi = pv[i], vs = pv[i + 4u];
+                pv[i] = (hi ? vs : vi) + subgroupShuffleXor(hi ? vi : vs, 8u);
+            }
+            [[unroll]] for (uint i = 0u; i < 2u; i++) {
+                bool hi = (lane & 4u) != 0u;
+                float vi = pv[i], vs = pv[i + 2u];
+                pv[i] = (hi ? vs : vi) + subgroupShuffleXor(hi ? vi : vs, 4u);
+            }
+            {
+                bool hi = (lane & 2u) != 0u;
+                float vi = pv[0], vs = pv[1];
+                pv[0] = (hi ? vs : vi) + subgroupShuffleXor(hi ? vi : vs, 2u);
+            }
+            pv[0] += subgroupShuffleXor(pv[0], 1u);
+            float r = max(pv[0], 0.0);
+            uint lr = lane >> 3u, base = lr << 3u;
+            float h0 = shfl32(r, base), h1 = shfl32(r, base + 2u), h2 = shfl32(r, base + 4u), h3 = shfl32(r, base + 6u);
+            float s = ((h0 + h1) + h2) + h3;
+            uint jg = w * 4u + lr, nb = (basep + jg + 1u) / 4u;
+            if (lane == base && nb > p.top && b < nb) p.score.v[(r1 + jg) * p.nbs + b] = s * INV_SQRT128;
+        }
+        return;
+    }
     vec4 qv[16];
     [[unroll]] for (uint i = 0u; i < 16u; i++) {
         uint j = i >> 2u, h = i & 3u;
         qv[i] = j < nw ? q4.v[(r1 + w * 4u + j) * 128u + h * 32u + lane] : vec4(0.0);
     }
-    uint x0 = gl_WorkGroupID.x, gx = gl_NumWorkGroups.x;
-    if (x0 >= nmax) return;
-    if (w == 0u) sk[lane] = pool4.v[x0 * 32u + lane];
-    barrier();
-    uint cur = 0u;
     for (uint b = x0; b < nmax; b += gx) {
-        uint bnext = b + gx;
-        bool has_next = bnext < nmax;
-        vec4 k = sk[cur * 32u + lane];
-        vec4 kn = vec4(0.0);
-        if (w == 0u && has_next) kn = pool4.v[bnext * 32u + lane];
+        vec4 k = pool4.v[b * 32u + lane];
         float pv[16];
         [[unroll]] for (uint i = 0u; i < 16u; i++) {
             uint j = i >> 2u;
             pv[i] = j < nw ? dot(qv[i], k) : 0.0;
         }
-        // warp_sum_scatter<16>: stage S halves the live sums and pairs lanes by xor S, the same tree as warp_sum.
         [[unroll]] for (uint i = 0u; i < 8u; i++) {
             bool hi = (lane & 16u) != 0u;
             float vi = pv[i], vs = pv[i + 8u];
@@ -70,8 +102,5 @@ void main() {
         float s = ((h0 + h1) + h2) + h3;
         uint jg = w * 4u + lr, nb = (basep + jg + 1u) / 4u;
         if (lane == base && jg < n && nb > p.top && b < nb) p.score.v[(r1 + jg) * p.nbs + b] = s * INV_SQRT128;
-        if (w == 0u && has_next) sk[(cur ^ 1u) * 32u + lane] = kn;
-        barrier();
-        cur ^= 1u;
     }
 }

@@ -193,7 +193,7 @@ pub fn gpu_weight_types(g: &crate::gguf::Gguf) -> Vec<GgmlType> {
 /// Scratch rows for `hc_read` and `ple`: the decode buffers (`GpuModel::hc_at`) or the prefill slab, where `gemm`
 /// runs their matrices as dense GEMMs over the chunk. `hq` 0: no int8 copy of h.
 #[derive(Clone, Copy)]
-struct HcAt { xn: u64, xnq: u64, lo: u64, hg: u64, inj: u64, h: u64, hq: u64, emb: u64, pk: u64, pq: u64, pg: u64, pn: u64, pv: u64, gemm: bool }
+struct HcAt { xn: u64, xnq: u64, lo: u64, hg: u64, inj: u64, h: u64, hq: u64, emb: u64, pk: u64, pq: u64, pg: u64, pn: u64, pv: u64, hsc: u64, gemm: bool }
 
 /// The PLE gates and normalized conv input for `nt` rows at `x` with PLE input `emb`, into `a.pk`..`pn`.
 fn ple_prep(g: &dyn Backend, c: &crate::config::ModelConfig, pl: &Ple, x: u64, emb: u64, nt: usize, a: &HcAt) -> anyhow::Result<()> {
@@ -5596,7 +5596,7 @@ impl<'a> GpuModel<'a> {
         } else {
             0
         };
-        HcAt { xn: p("xn"), xnq: p("xnq"), lo: p("lo"), hg: p("hg"), inj: p("inj"), h: p("h"), hq, emb: p("emb"), pk: p("pk"), pq: p("pq"), pg: p("pg"), pn: p("pn"), pv: p("pv"), gemm: false }
+        HcAt { xn: p("xn"), xnq: p("xnq"), lo: p("lo"), hg: p("hg"), inj: p("inj"), h: p("h"), hq, emb: p("emb"), pk: p("pk"), pq: p("pq"), pg: p("pg"), pn: p("pn"), pv: p("pv"), hsc: 0, gemm: false }
     }
 
     /// y[t] = W x[t] for t < nt: GEMV, or a dense GEMM for `a.gemm`.
@@ -5612,13 +5612,24 @@ impl<'a> GpuModel<'a> {
         let (ne, hc, d) = (c.n_embd, c.hc_n, c.hc_n * c.n_embd);
         // The norm also quantizes its output for the down + inject GEMV, where the backend does both in one launch.
         let xq = if !a.gemm && hr.inject.is_some() && g.hc_norm_xq(ne) { a.xnq } else { 0 };
-        // Prefill GEMMs on HIP: the norm also leaves xn quantized for the int8 GEMMs (`down`, then `inj` with SAME_X).
+        // Prefill GEMMs on HIP and Vulkan: the norm also leaves xn quantized for the int8 GEMMs (`down`, then `inj`
+        // with SAME_X). Vulkan does the write, norm and q8 row in one launch.
         let hip_gemm = a.gemm && g.name() == "hip";
+        let vulkan_gemm = a.gemm && g.name() == "vulkan"
+            && g.int8_gemm(hr.down.ty) && hr.inject.as_ref().is_some_and(|w| g.int8_gemm(w.ty));
+        let q8_gemm = hip_gemm || vulkan_gemm;
         let mut xq_done = false;
+        let mut used_sc = false;
+        let want_sc = vulkan_gemm && a.hsc != 0;
         match pre {
             Some((out, clear)) => {
                 let cnt = self.hc_cnt.as_ref().filter(|_| nt <= HC_CNT).map_or(0, |b| b.addr());
-                if hip_gemm && cnt == 0 {
+                if want_sc && g.hc_write_norm_q8_sc(r, out, a.inj, hr.norm.ptr, a.xn, a.hsc, ne, hc, nt, clear, c.eps, cnt)? {
+                    xq_done = true;
+                    used_sc = true;
+                } else if vulkan_gemm && g.hc_write_norm_q8(r, out, a.inj, hr.norm.ptr, a.xn, ne, hc, nt, clear, c.eps, cnt)? {
+                    xq_done = true;
+                } else if hip_gemm && cnt == 0 {
                     g.hc_write(r, out, a.inj, ne, hc, nt, clear)?;
                     xq_done = g.rms_norm_streams_q8(r, hr.norm.ptr, a.xn, ne, hc, nt, c.eps)?;
                     if !xq_done { g.rms_norm_streams(r, hr.norm.ptr, a.xn, ne, hc, nt, c.eps, 0)?; }
@@ -5627,7 +5638,12 @@ impl<'a> GpuModel<'a> {
                 }
             }
             None => {
-                if hip_gemm { xq_done = g.rms_norm_streams_q8(r, hr.norm.ptr, a.xn, ne, hc, nt, c.eps)?; }
+                if want_sc && g.rms_norm_streams_q8_sc(r, hr.norm.ptr, a.xn, a.hsc, ne, hc, nt, c.eps)? {
+                    xq_done = true;
+                    used_sc = true;
+                } else if q8_gemm {
+                    xq_done = g.rms_norm_streams_q8(r, hr.norm.ptr, a.xn, ne, hc, nt, c.eps)?;
+                }
                 if !xq_done { g.rms_norm_streams(r, hr.norm.ptr, a.xn, ne, hc, nt, c.eps, xq)?; }
             }
         }
@@ -5636,7 +5652,7 @@ impl<'a> GpuModel<'a> {
             Some(inj) if a.gemm => {
                 g.gemm_dense(&hr.down, nt, a.xn, d, a.lo, c.hc_rank, if xq_done { crate::backend::SAME_X } else { 0 })?;
                 // a.xn is still the rows `down` quantized: HIP and Vulkan int8 GEMMs keep them (CUDA's launches stay as they were).
-                g.gemm_dense(inj, nt, a.xn, d, a.inj, hc, if matches!(g.name(), "hip" | "vulkan") { crate::backend::SAME_X } else { 0 })?;
+                g.gemm_dense(inj, nt, a.xn, d, a.inj, hc, if xq_done || matches!(g.name(), "hip" | "vulkan") { crate::backend::SAME_X } else { 0 })?;
             }
             Some(inj) if g.gemvq2_silu(&hr.down, inj, a.xn, xq, a.lo, a.inj, 1.0 / hc as f32, nt)? => silu_done = true,
             Some(inj) => {
@@ -5664,7 +5680,9 @@ impl<'a> GpuModel<'a> {
             } else {
                 self.hmv(a, &hr.up, a.lo, c.hc_rank, a.hg, d, nt)?;
             }
-            g.hc_mix_q(a.xn, a.hg, a.h, ne, hc, nt, a.hq)?;
+            if !(used_sc && g.hc_mix_norm_q(r, hr.norm.ptr, a.hsc, a.hg, a.h, ne, hc, nt, a.hq)?) {
+                g.hc_mix_q(a.xn, a.hg, a.h, ne, hc, nt, a.hq)?;
+            }
         }
         Ok(())
     }
@@ -6987,8 +7005,8 @@ impl<'a> GpuModel<'a> {
                             g.gemm_dense(alpha, nt, p("h"), ne, g_dst, nv, crate::backend::SAME_X)
                         })?;
                     } else {
-                        // A backend whose batch runs in order (HIP) reads gate in the qkv launch rather than beside conv_silu.
-                        let gate_paired = dense.is_none() && !g.batch_overlaps() && qkv.ty == gate.ty && qkv.cols == gate.cols;
+                        // Same-type qkv and gate share the input and one launch (gemvq2); order-preserving backends already paired them.
+                        let gate_paired = dense.is_none() && qkv.ty == gate.ty && qkv.cols == gate.cols;
                         if gate_paired { mv2(qkv, gate, "qkv", "z")?; } else { mv(qkv, "h", ne, "qkv", channels)?; }
                         // One token with 128-wide heads: conv_silu also does the q and k l2 norms.
                         // Overlap conv_silu (reads "qkv", writes "y") with gate/beta/alpha GEMVs (read "hq", write "z"/"beta"/"g").
@@ -7865,7 +7883,7 @@ mod tests {
                 let sb = slab.addr();
                 let a = super::HcAt { xn: sb + 4 * xn as u64, xnq: 0, lo: sb + 4 * lo as u64, hg: sb + 4 * hg as u64, inj: 0,
                     h: sb + 4 * h as u64, hq: 0, emb: eb.addr(), pk: sb + 4 * pk as u64, pq: sb + 4 * pq as u64,
-                    pg: sb + 4 * pg as u64, pn: sb + 4 * pn as u64, pv: sb + 4 * pv as u64, gemm: true };
+                    pg: sb + 4 * pg as u64, pn: sb + 4 * pn as u64, pv: sb + 4 * pv as u64, hsc: 0, gemm: true };
                 g.put(&[0i32, 0], &ple_step, 0).unwrap();
                 super::ple_block(g, c, &pl, xb.addr(), eb.addr(), ring.addr(), ple_step.addr(), &ple_step, 0, nt, tile, &a).unwrap();
                 (g.get::<f32>(&xb, 0, nt * d).unwrap(), g.get::<f32>(&ring, 0, 16 * d).unwrap())

@@ -16,7 +16,7 @@ Kernel changes over upstream:
 
 - Vulkan prefill GEMM (`gemmi_r2`, `gemm_f_r2`): RDNA2 4x4 register tiles, 9-uvec2 padded LDS rows, paired 64-bit LDS loads, scale/min loads deferred past the dot loop, and one block scale/min load per 16 values for Q8_0, Q4_K and Q5_K.
 - Vulkan QSA gather prefill (`attn_prefill_gather`, `STRATA_VK_QSA_GATHER=4096`): one workgroup per KV head with all 8 query heads when the model has 8 query heads per KV head, query registers hoisted across the 4 cells, transposed query layout, K/V prefetch per 32-cell chunk, and double-buffered score/weight shared memory.
-- Vulkan QSA indexer scores (`qsa_score`, `qsa_score_s`): single-row decode path keeps the 4 query heads in registers and scatter-reduces them together; prefill chunks hold 4 rows per warp in registers and stage each 512 B pool row once in shared memory for 32 rows; bit-exact with the per-row kernel.
+- Vulkan QSA indexer scores (`qsa_score`, `qsa_score_s`): single-row decode path keeps the 4 query heads in registers and scatter-reduces them together; prefill chunks hold 4 rows per warp in registers and read each 512 B pool row directly from L1/L2 (no shared staging barrier) for 32 rows; bit-exact with the per-row kernel.
 - Vulkan decode: parallel PLE table row reads, `STRATA_PLE_TILE=256` keeps more experts GPU-resident, direct block-decode fast paths for Q8_0/Q4_K/Q5_K/IQ4_XS/IQ3_S/IQ3_XXS/IQ2_XXS/IQ2_XS/IQ2_S, 64-bit activation loads, and MoE combine layers skip the device-scope barrier unless an expert spilled to the CPU.
 - Vulkan Inkling 2 Mini tile attention (`ink_attn_prefill_tile`): 512 threads and two keys per step with 16-lane reductions.
 - Vulkan `quant_q8`: 16-byte loads and stores with alignment guards.
@@ -29,11 +29,11 @@ Host: AMD Ryzen 5 5600G, 38 GiB RAM, AMD Radeon RX 6700 XT 12 GB, RADV (Mesa 26.
 | Prompt | Context | Chunk | Prefill (tok/s) | Decode suffix (tok/s) | Decode no draft (tok/s) |
 |---:|---:|---:|---:|---:|---:|
 | 10K | 16384 | 8192 | 1815 | 277 | — |
-| 32K | 36864 | 8192 | 1786 | 264 | 87.2 |
-| 100K | 131072 | 4096 | 1644 | 246 | 89.5 |
+| 32K | 36864 | 4096 | 1881 | 271 | 95.2 |
+| 100K | 131072 | 4096 | 1752 | 245 | 88.5–90.7 |
 | 256K | 262144 | 4096 | 1104 | 151 | — |
 
-> **Note:** Measurements use `STRATA_PLE_TILE=256`; the 100K row also uses `--vram-margin 256 STRATA_ADAPT_EVERY=0` (5645 resident experts, no cache swaps). Decode suffix uses `--spec-type suffix` on the benchmark's repeated text (100% acceptance); it is not representative of varied prose. No-draft decode is the real proxy: 100K rose from 30.6 to 89.5–90.2 tok/s after parallel PLE reads, direct GEMV block decode, unfused MoE down/combine, QSA score and decode-loop changes, host-mapped per-layer route history (removes 40 uncached BAR routing reads per token), one-shot Host copy, RDNA2 GQA decode grouping G=4, 512-thread `hc_write_norm`, two-block `qsa_score` latency hiding, warp-aggregated `qsa_select` histogram atomics, and the multi-block `qsa_sel_hist`/`qsa_sel_count`/`qsa_sel_write` selection chain. Prefill varies about ±0.5% run to run; decode varies a few percent. The 256K row predates these changes.
+> **Note:** Measurements use `STRATA_PLE_TILE=256`; the 32K/100K rows use `--chunk 4096 --vram-margin 256 STRATA_ADAPT_EVERY=0` (5680 resident experts at 100K, no cache swaps). Decode suffix uses `--spec-type suffix` on the benchmark's repeated text (100% acceptance); it is not representative of varied prose. No-draft decode is the real proxy: 100K rose from 30.6 to 88.5–90.7 tok/s after parallel PLE reads, direct GEMV block decode, unfused MoE down/combine, QSA score and decode-loop changes, host-mapped per-layer route history (removes 40 uncached BAR routing reads per token), one-shot Host copy, RDNA2 GQA decode grouping G=4, 512-thread `hc_write_norm`, two-block `qsa_score` latency hiding, warp-aggregated `qsa_select` histogram atomics, the multi-block `qsa_sel_hist`/`qsa_sel_count`/`qsa_sel_write` selection chain, decode qkv+gate `gemvq2` pairing, and prefill fusions (`hc_norm_all`/`hc_mix_norm_q` per-token scales, deferred FFN `hc_write`, `qsa_score_s` direct pool loads, `gemmi_r2`/`gemm_f_r2` FMA form, late-V gather). Prefill varies about ±0.5% run to run; decode varies a few percent. The 10K/256K rows predate these changes.
 
 Supported models: [Qwen3](docs/MODELS.md#qwen-models), [Qwen3-Next](docs/MODELS.md#qwen-models),
 [Qwen3.5/3.6](docs/MODELS.md#qwen-models), [Qwen3.8-Flash-Next](docs/MODELS.md#qwen-models),

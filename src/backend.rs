@@ -723,6 +723,19 @@ pub trait Backend: Send {
     /// `rms_norm_streams` that also leaves `out` (rows of hc * n) quantized for the int8 GEMM, so the next GEMM with
     /// `SAME_X` on it need not. False (and nothing done, not even the norm) when the backend or the shape does not.
     fn rms_norm_streams_q8(&self, _x: u64, _w: u64, _out: u64, _n: usize, _hc: usize, _nt: usize, _eps: f32) -> anyhow::Result<bool> { Ok(false) }
+    /// `hc_write_norm` that also leaves `xn` quantized as `rms_norm_streams_q8` writes it, in one launch.
+    /// False (nothing done) when the backend or the shape does not support it.
+    #[allow(clippy::too_many_arguments)]
+    fn hc_write_norm_q8(&self, _r: u64, _out: u64, _inj: u64, _w: u64, _xn: u64, _n: usize, _hc: usize, _nt: usize, _clear: bool, _eps: f32, _cnt: u64) -> anyhow::Result<bool> { Ok(false) }
+    /// `rms_norm_streams_q8` variant that writes the per-token per-stream scales to `sc` and leaves `out` untouched.
+    #[allow(clippy::too_many_arguments)]
+    fn rms_norm_streams_q8_sc(&self, _x: u64, _w: u64, _out: u64, _sc: u64, _n: usize, _hc: usize, _nt: usize, _eps: f32) -> anyhow::Result<bool> { Ok(false) }
+    /// `hc_write_norm_q8` variant that writes the per-token per-stream scales to `sc` and leaves `xn` untouched.
+    #[allow(clippy::too_many_arguments)]
+    fn hc_write_norm_q8_sc(&self, _r: u64, _out: u64, _inj: u64, _w: u64, _xn: u64, _sc: u64, _n: usize, _hc: usize, _nt: usize, _clear: bool, _eps: f32, _cnt: u64) -> anyhow::Result<bool> { Ok(false) }
+    /// `hc_mix_q` reading the unnormalised stacks `r`, gamma `w` and per-token scales `sc` instead of normalized `xn`.
+    #[allow(clippy::too_many_arguments)]
+    fn hc_mix_norm_q(&self, _r: u64, _w: u64, _sc: u64, _g: u64, _out: u64, _n: usize, _hc: usize, _nt: usize, _xq: u64) -> anyhow::Result<bool> { Ok(false) }
     /// Per-stream RMSNorm of nt stacks of hc rows of n (contiguous) with the hc x n gamma `w`. `xq` not 0: the output
     /// also goes there as `quant_xq` writes nt rows of hc * n.
     fn rms_norm_streams(&self, x: u64, w: u64, out: u64, n: usize, hc: usize, nt: usize, eps: f32, xq: u64) -> anyhow::Result<()> {

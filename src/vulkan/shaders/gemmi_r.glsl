@@ -76,7 +76,7 @@ void main() {
     uint wh = LANE >> 4, r8 = 8 * wh, n = gl_WorkGroupID.x * BN + 16 * WARP + (LANE & 15);
     U8 wr = U8(wd + uint64_t(min(n, p.rows - 1)) * rowb(cols));
     load_tables();
-    precise float acc[BM / 16][8];
+    float acc[BM / 16][8];
     [[unroll]] for (uint i = 0; i < BM / 16; i++) [[unroll]] for (uint e = 0; e < 8; e++) acc[i][e] = 0.0;
     // Step kb + 1 is loaded while step kb's products run, as in gemmi.
     Weights w, wn;
@@ -110,8 +110,8 @@ void main() {
                     coopmat<int, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(I2F_BIAS));
                 if (FR == 2) c = coopMatMulAdd(a[1], b[1], c);
                 [[unroll]] for (uint e = 0; e < 8; e++) {  // gemmi's scale_add
-                    precise float s = dx[e >> 2][e & 3] * dw, v = intBitsToFloat(c[e]) - 12582912.0;
-                    if (MIN) { precise float f = fma(v, s, -(sx[e >> 2][e & 3] * mw)); acc[i][e] = acc[i][e] + f; }
+                    float s = dx[e >> 2][e & 3] * dw, v = intBitsToFloat(c[e]) - 12582912.0;
+                    if (MIN) { acc[i][e] = fma(-sx[e >> 2][e & 3], mw, fma(v, s, acc[i][e])); }
                     else acc[i][e] = fma(v, s, acc[i][e]);
                 }
             }

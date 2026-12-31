@@ -34,11 +34,11 @@ shared float wmn[MIN ? (64 * 4) : 1];
 const int I2F_BIAS = 0x4B400000;
 float i2f_small(int bc) { return intBitsToFloat(bc) - 12582912.0; }
 
-void scale_add(inout precise float acc, int bc, float dx, float dw, float sx, float mw) {
-    precise float s = dx * dw;
+void scale_add(inout float acc, int bc, float dx, float dw, float sx, float mw) {
+    float s = dx * dw;
     if (MIN) {
-        precise float f = fma(i2f_small(bc), s, -(sx * mw));
-        acc = acc + f;
+        acc = fma(i2f_small(bc), s, acc);
+        acc = fma(-sx, mw, acc);
     } else {
         acc = fma(i2f_small(bc), s, acc);
     }
@@ -139,7 +139,7 @@ void main() {
         bool xok = xr < sub_cnt;
         uint xo = xok ? (uint64_t(p.xrow) != 0ul ? uint(p.xrow.v[m_base + xr]) : (m_base + xr)) * q8_row_words : 0u;
 
-        precise float acc[4][4];
+        float acc[4][4];
         [[unroll]] for (uint i = 0u; i < 4u; i++)
             [[unroll]] for (uint j = 0u; j < 4u; j++) acc[i][j] = 0.0;
 

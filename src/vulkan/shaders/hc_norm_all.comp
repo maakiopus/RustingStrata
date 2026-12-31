@@ -1,0 +1,93 @@
+#version 460
+layout(local_size_x = 256) in;
+#include "common.glsl"
+// Prefill path for hc_write_norm / rms_norm_streams: one workgroup per token handles all HC streams
+// (HC <= 4, n = NK * 256 <= 2048) in registers: reads `out` once for all streams, updates r, sums the
+// per-stream squares in the same thread order as the per-stream kernel, and writes the normalised xn.
+// Q8 = 1 also writes the gemmi q8 row (cols = HC * n) in the quant_q8 layout (non-LLAMA scale per 32),
+// one warp per 32-value block, avoiding the separate quant_q8 pass over xn.
+layout(constant_id = 1) const uint HC = 4;
+layout(constant_id = 2) const uint NK = 8;
+layout(constant_id = 3) const uint Q8 = 0;
+layout(push_constant) uniform P { F32 r; F32 out_; F32 inj; F32 w; F32 xn; uint n; uint clear; float eps; U32 xq; F32 sc; } p;
+shared float s_gc[4];
+shared float s_red[4][8];
+
+int shfl_i(int v, uint src) { return W64 ? subgroupShuffle(v, (gl_SubgroupInvocationID & ~31u) | src) : subgroupShuffle(v, src); }
+float shfl_f(float v, uint src) { return W64 ? subgroupShuffle(v, (gl_SubgroupInvocationID & ~31u) | src) : subgroupShuffle(v, src); }
+
+void main() {
+    uint t = gl_WorkGroupID.x, tid = gl_LocalInvocationID.x, lane = LANE, warp = WARP, lw = tid >> 5u;
+    uint n = p.n, oo = t * n;
+    bool upd = uint64_t(p.out_) != 0ul;
+    if (upd && tid < HC) s_gc[tid] = 2.0 * sigmoid(fdiv(p.inj.v[t * HC + tid], float(HC)));
+    if (upd) barrier();
+    float v[HC][NK];
+    float sum[HC];
+    [[unroll]] for (uint c = 0u; c < HC; c++) sum[c] = 0.0;
+    [[unroll]] for (uint k = 0u; k < NK; k++) {
+        uint i = tid + k * 256u;
+        if (upd) {
+            float o = p.out_.v[oo + i];
+            [[unroll]] for (uint c = 0u; c < HC; c++) {
+                uint ro = (t * HC + c) * n + i;
+                float val = fma(o, s_gc[c], p.r.v[ro]);
+                p.r.v[ro] = val;
+                v[c][k] = val;
+                sum[c] += val * val;
+            }
+        } else {
+            [[unroll]] for (uint c = 0u; c < HC; c++) {
+                uint ro = (t * HC + c) * n + i;
+                float val = p.r.v[ro];
+                v[c][k] = val;
+                sum[c] += val * val;
+            }
+        }
+    }
+    float x[HC];
+    [[unroll]] for (uint c = 0u; c < HC; c++) x[c] = warp_sum(sum[c]);
+    barrier();
+    if (lane == 0u) [[unroll]] for (uint c = 0u; c < HC; c++) s_red[c][warp] = x[c];
+    barrier();
+    float sc[HC];
+    [[unroll]] for (uint c = 0u; c < HC; c++) {
+        float tot = warp_sum(lane < 8u ? s_red[c][lane] : 0.0);
+        sc[c] = fdiv(1.0, sqrt_(fdiv(tot, float(n)) + p.eps));
+    }
+    bool scale_only = uint64_t(p.sc) != 0ul;
+    if (scale_only) [[unroll]] for (uint c = 0u; c < HC; c++) if (tid == c) p.sc.v[t * HC + c] = sc[c];
+    [[unroll]] for (uint k = 0u; k < NK; k++) {
+        uint i = tid + k * 256u;
+        [[unroll]] for (uint c = 0u; c < HC; c++) {
+            uint ro = (t * HC + c) * n + i;
+            float ov = v[c][k] * sc[c] * p.w.v[c * n + i];
+            v[c][k] = ov;
+            if (!scale_only) p.xn.v[ro] = ov;
+        }
+    }
+    if (Q8 != 0u) {
+        uint cols = HC * n, row_words = (cols + cols / 8u + cols / 4u) / 4u, base = t * row_words;
+        U32 qb = U32(uint64_t(p.xq));
+        [[unroll]] for (uint c = 0u; c < HC; c++) [[unroll]] for (uint k = 0u; k < NK; k++) {
+            float ov = v[c][k];
+            float mx = warp_max(abs(ov)), d = 0.0, id = 0.0;
+            if (lane == 0u) { d = rcp_d(mx, 127.0); id = mx > 0.0 ? rcp_d(127.0, mx) : 0.0; }
+            d = shfl_f(d, 0u); id = shfl_f(id, 0u);
+            int q = int(roundEven(ov * id));
+            uint gbase = c * n + lw * 32u + k * 256u;
+            if (lane == 0u) qb.v[base + cols / 4u + gbase / 32u] = floatBitsToUint(d);
+            int qs = q;
+            qs += subgroupShuffleXor(qs, 1); qs += subgroupShuffleXor(qs, 2);
+            qs += subgroupShuffleXor(qs, 4); qs += subgroupShuffleXor(qs, 8);
+            if (lane == 0u || lane == 16u)
+                qb.v[base + cols / 4u + cols / 32u + gbase / 16u + (lane >> 4u)] = floatBitsToUint(d * float(qs));
+            uint lb = lane & ~3u;
+            int q0 = shfl_i(q, lb), q1 = shfl_i(q, lb + 1u), q2 = shfl_i(q, lb + 2u), q3 = shfl_i(q, lb + 3u);
+            if ((lane & 3u) == 0u) qb.v[base + (gbase + lane) / 4u] = pack4(q0, q1, q2, q3);
+        }
+    }
+    if (upd && p.clear != 0u) {
+        [[unroll]] for (uint k = 0u; k < NK; k++) p.out_.v[oo + tid + k * 256u] = 0.0;
+    }
+}

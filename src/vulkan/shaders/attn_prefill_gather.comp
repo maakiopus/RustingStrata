@@ -75,12 +75,13 @@ void main() {
     for (uint c0 = 0; c0 < n; c0 += C) {
         uint buf = (c0 / C) & 1u;
         float kf[J][PER];
-        uint vr[J][PER / 2];
+        uint cl[J];
         [[unroll]] for (uint j = 0; j < J; j++) {
             uint tt = c0 + w * J + j, kr[PER / 2];
-            uint row = ((cell(min(tt, n - 1)) * p.nkv + kvh) * HD + lane * PER) / 2;
-            ldrow(p.kc, row, tt < n, true, kr);
-            ldrow(p.vc, row, tt < n, false, vr[j]);
+            cl[j] = cell(min(tt, n - 1));
+            uint row = ((cl[j] * p.nkv + kvh) * HD + lane * PER) / 2;
+            // Past `n` the loop loads the last valid cell too; its score is masked to -inf below and its weight is 0.
+            ldrow(p.kc, row, true, true, kr);
             [[unroll]] for (uint d = 0; d < PER; d++) kf[j][d] = hraw(kr[d / 2], d);
         }
         [[unroll]] for (uint hb = 0; hb < G; hb += GB) {
@@ -123,8 +124,11 @@ void main() {
             [[unroll]] for (uint d = 0; d < PER; d++) acc[i * PER + d] *= cs;
         }
         [[unroll]] for (uint j = 0; j < J; j++) {
+            uint row = ((cl[j] * p.nkv + kvh) * HD + lane * PER) / 2;
+            uint vr[PER / 2];
+            ldrow(p.vc, row, true, false, vr);
             float vf[PER];
-            [[unroll]] for (uint d = 0; d < PER; d++) vf[d] = hraw(vr[j][d / 2], d);
+            [[unroll]] for (uint d = 0; d < PER; d++) vf[d] = hraw(vr[d / 2], d);
             [[unroll]] for (uint i = 0; i < G; i++) {
                 float e = ss[(buf * G + i) * C + w * J + j];  // 0 past n (its score was -inf)
                 [[unroll]] for (uint d = 0; d < PER; d++) acc[i * PER + d] = fma(e, vf[d], acc[i * PER + d]);

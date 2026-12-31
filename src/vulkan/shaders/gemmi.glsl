@@ -47,11 +47,11 @@ shared float xd[DB][XM][2], xsum[DB][XM][4], wsc[DB][64][4], wmn[DB][64][4];
 const int I2F_BIAS = 0x4B400000;
 float i2f_small(int bc) { return intBitsToFloat(bc) - 12582912.0; }
 // acc += dx dw c - sx mw for the biased sum bc, rounded as in kernels.cu.
-void scale_add(inout precise float acc, int bc, float dx, float dw, float sx, float mw) {
-    precise float s = dx * dw;
+void scale_add(inout float acc, int bc, float dx, float dw, float sx, float mw) {
+    float s = dx * dw;
     if (MIN) {
-        precise float f = fma(i2f_small(bc), s, -(sx * mw));
-        acc = acc + f;
+        acc = fma(i2f_small(bc), s, acc);
+        acc = fma(-sx, mw, acc);
     } else {
         acc = fma(i2f_small(bc), s, acc);
     }
@@ -148,7 +148,7 @@ void main() {
     const uint k0 = 0, kz = 0;
     uint k1 = p.nk;
 #endif
-    precise float acc[2][2][8];
+    float acc[2][2][8];
     [[unroll]] for (uint a = 0; a < 2; a++) for (uint b = 0; b < 2; b++) for (uint i = 0; i < 8; i++) acc[a][b][i] = 0.0;
     // W step kb is decoded into registers during step kb - 1's products and stored after them, as kernels.cu.
     uvec4 wv; float d, m;

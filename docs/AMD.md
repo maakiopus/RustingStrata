@@ -43,29 +43,33 @@ KV head with all 8 query heads when a KV head has 8 query heads (G=8), otherwise
 non-rotated queries transposed in shared memory, hoists one head's 8 query values into registers for all 4 cells
 in the chunk, prefetches K and V rows together per 32-cell chunk, and double-buffers the score/weight arrays.
 
-The QSA indexer's prefill kernel (`qsa_score_s`) keeps 4 query rows x 4 heads per warp in registers and stages each
-512 B pool row once in shared memory for a 32-row workgroup; the single-row decode path (`qsa_score`) keeps its four
-heads in registers and scatter-reduces them together. Both stay bit-identical to the per-row kernel. Decode GEMV
+The QSA indexer's prefill kernel (`qsa_score_s`) keeps 4 query rows x 4 heads per warp in registers and reads each
+512 B pool row directly from L1/L2 (no shared staging barrier) for a 32-row workgroup; the single-row decode path
+(`qsa_score`) keeps its four heads in registers and scatter-reduces them together. Both stay bit-identical to the
+per-row kernel. Decode GEMV
 (`gemv_q`, `moe_gemv_q`, `moe_down_combine`) uses direct block-field loads for the common quant types and 64-bit
 activation loads; PLE table rows are read in parallel for single tokens (the model's n-gram table is a 39 GB mapped
 file and each token touches 16 cold rows). `STRATA_PLE_TILE=256` shrinks the prefill slab from 2183 to 1345 MB at
 chunk 8192, keeping 4880 instead of 4136 experts resident at 131072 context.
 
 On an RX 6700 XT (gfx1031, RADV, Mesa 26.3.3) with Qwen4 Swift IQ3_XXS and `STRATA_VK_QSA_GATHER=4096`:
-10K suffix-draft prompt 1815 tok/s prefill and 277 tok/s verify decode; 32K 1786 / 264; 100K at context 131072
-1644 prefill, 246 suffix verify and 89.5–90.2 no-draft decode with `--chunk 4096 --vram-margin 256
-STRATA_ADAPT_EVERY=0` (64/64 suffix drafts accepted on repeated benchmark text). No-draft decode at 100K rose
-from 30.6 tok/s with serial PLE reads to 89.5–90.2 tok/s with 5645 resident experts and no cache swaps. Decode changes
-include unfused MoE down/combine (`STRATA_VK_FUSE_DOWN=0` default on RDNA2), 8-superblock unrolling for
-single-token `gemv_q`, a 512-workgroup target for one-token `moe_gemv_q`, two-chunk IQ staging (`qw2`) in
-`gemmi_r2`, per-layer VRAM routing history copied to host-mapped memory at the end of a forward (removing 40
-uncached BAR route reads per token), RDNA2 decode attention at GQA group G=4, 512-thread `hc_write_norm` with one
-quantizer reciprocal per block, two-block latency hiding in decode `qsa_score`, warp-aggregated histogram atomics
-in `qsa_select`, and the multi-block `qsa_sel_hist`/`qsa_sel_count`/`qsa_sel_write` selection chain (five launches,
-custom `STRATA_VK_QSA_SLICES` slice count, `STRATA_QSA_PAR` gate; `qsa_select` also gains four-way score prefetch,
-early stop on a unique boundary bin, and the sliding-window block range). Isolated qsa score+select at 25600
-blocks dropped 64 to 25 us per layer. Attention trace time for 10K dropped from 2.149 to 1.029 s (-52%).
-Run-to-run prefill variance on this box is about ±0.5% (decode a few %).
+10K suffix-draft prompt 1815 tok/s prefill and 277 tok/s verify decode (older build); 32K 1881 prefill, 271 suffix
+verify and 95.2 no-draft decode; 100K at context 131072 1746–1752 prefill, 245 suffix verify and 88.5–90.7 no-draft
+decode with `--chunk 4096 --vram-margin 256 STRATA_ADAPT_EVERY=0` (64/64 suffix drafts accepted on repeated
+benchmark text, 5680 resident experts, no cache swaps). No-draft decode at 100K rose from 30.6 tok/s with serial
+PLE reads to 88.5–90.7 tok/s. Decode changes include unfused MoE down/combine (`STRATA_VK_FUSE_DOWN=0` default on
+RDNA2), 8-superblock unrolling for single-token `gemv_q`, a 512-workgroup target for one-token `moe_gemv_q`,
+two-chunk IQ staging (`qw2`) in `gemmi_r2`, per-layer VRAM routing history copied to host-mapped memory at the end of
+a forward (removing 40 uncached BAR route reads per token), RDNA2 decode attention at GQA group G=4, 512-thread
+`hc_write_norm` with one quantizer reciprocal per block, two-block latency hiding in decode `qsa_score`,
+warp-aggregated histogram atomics in `qsa_select`, the multi-block `qsa_sel_hist`/`qsa_sel_count`/`qsa_sel_write`
+selection chain (five launches, custom `STRATA_VK_QSA_SLICES` slice count, `STRATA_QSA_PAR` gate; `qsa_select` also
+gains four-way score prefetch, early stop on a unique boundary bin, and the sliding-window block range), and
+qkv+gate `gemvq2` pairing. Prefill changes include direct L1/L2 pool loads in `qsa_score_s`, late V loads and no
+guard branches in `attn_prefill_gather`, two-FMA `scale_add` and no `precise` in `gemmi_r2`, unrolled K loop in
+`gemm_f_r2`, fused `hc_norm_all`/`hc_mix_norm_q` with per-token RMSNorm scales, and deferred FFN `hc_write` into the
+next `hc_read`. Isolated qsa score+select at 25600 blocks dropped 64 to 25 us per layer. Attention trace time for
+10K dropped from 2.149 to 1.029 s (-52%). Run-to-run prefill variance on this box is about ±0.5% (decode a few %).
 The HIP backend also enables its RDNA2 int8 prefill and wave32 QSA gather by default on gfx1030..gfx1032; see
 [HIP.md](HIP.md).
 
