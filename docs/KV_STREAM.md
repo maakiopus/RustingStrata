@@ -97,5 +97,6 @@ flattening instead of steepening.
   layout or paged kernel for it.
 - **Inkling 2's SWA layers and graphed decode.** Sliding-window layers keep their contiguous caches, and a paged
   layer runs outside the execution graphs.
-- **llama numerics** and the tiled non-coop prefill kernel (Vulkan's `attn_prefill_dp`) reject the paged path.
+- **llama numerics** rejects the paged path. The tiled non-coop Vulkan prefill kernel (`attn_prefill_tile`)
+  supports the paged page table as of its `PAGED` specialization.
 - **Shapes**: multi-slot decode (`step_rows`), image/batch-row prefill, DFlash and an external draft model.

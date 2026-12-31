@@ -3777,10 +3777,14 @@ impl Backend for Vk {
                     if self.0.attn_dotk && !self.0.dotk_logged.swap(true, std::sync::atomic::Ordering::Relaxed) {
                         eprintln!("vk attn int8-dot: {} (hd={hd}, K mode {})", if dotk { "int8-dot tile kernel active" } else { "f16 tile, head_dim not 128/256" }, self.0.kv_k_mode);
                     }
-                    let tile = if dotk { "attn_prefill_tile_dot" } else { "attn_prefill_tile" };
-                    return self.run(tile, &[0, hd as u32], [n.div_ceil(bq), nkv * hgroups, 1],
+                    if dotk {
+                        return self.run("attn_prefill_tile_dot", &[0, hd as u32], [n.div_ceil(bq), nkv * hgroups, 1],
+                            &[&q, &kc, &vc, &qg, &out, &step, &(n as u32), &(nh as u32), &(nkv as u32), &scale, &qm, &(mw as u32),
+                              &(bq as u32), &(hper as u32), &(hgroups as u32), &(q_off as u32), &sink, &(win as i32)]);
+                    }
+                    return self.run("attn_prefill_tile", &[0, hd as u32], [n.div_ceil(bq), nkv * hgroups, 1],
                         &[&q, &kc, &vc, &qg, &out, &step, &(n as u32), &(nh as u32), &(nkv as u32), &scale, &qm, &(mw as u32),
-                          &(bq as u32), &(hper as u32), &(hgroups as u32), &(q_off as u32), &sink, &(win as i32)]);
+                          &(q_off as u32), &sink, &(win as i32), &0u64, &0u64, &0u64, &0u32]);
                 }
                 return self.run("attn_prefill_dp", &[0, (hd / 32) as u32], [n.div_ceil(4), nh, 1], &[&q, &kc, &vc, &qg, &out, &step, &(n as u32), &(nh as u32), &(nkv as u32), &scale, &qm, &(mw as u32), &(q_off as u32), &sink, &(win as i32)]);
             }
@@ -3823,13 +3827,13 @@ impl Backend for Vk {
         Ok(())
     }
     /// `attn_prefill_m` over the paged KV pool: as `attn_decode_q_paged`, the query tokens' causal keys resolve
-    /// through the page table (the PAGED specialization of the coop and dp kernels). The sliced submits, the QSA mask,
-    /// sink and window are `attn_prefill_m`'s; the llama-numerics and tiled non-coop kernels are not paged yet.
+    /// through the page table (the PAGED specialization of the coop, dp and tiled non-coop kernels). The sliced
+    /// submits, the QSA mask, sink and window are `attn_prefill_m`'s; llama-numerics is not paged yet.
     fn attn_prefill_m_paged(&self, q: u64, pool_k: u64, pool_v: u64, ring_k: u64, ring_v: u64, page_table: u64,
                             qg: u64, out: u64, step: u64, t: usize, nh: usize, nkv: usize, hd: usize, scale: f32,
                             page_size: usize, qm: u64, mw: usize, sink: u64, win: usize) -> anyhow::Result<()> {
         ensure!(self.0.llama == 0, "paged prefill attention: llama numerics not implemented");
-        ensure!(!self.0.dp_tile, "paged prefill attention: the tiled non-coop kernel is not paged yet");
+        ensure!(!self.0.dp_tile || [64, 128, 256].contains(&hd), "paged prefill attention: head_dim {hd} unsupported");
         if self.0.coop { ensure!([64, 128, 256].contains(&hd), "attention prefill: head_dim {hd} unsupported (64, 128 or 256)"); }
         if t == 0 { return Ok(()); }
         let pos = self.step_pos(step)?;
@@ -3841,6 +3845,10 @@ impl Backend for Vk {
         let rate = if adaptive { shape_rate(&self.0.attn_rates.lock().unwrap(), hd, nh, nkv, qsa) } else { 0 };
         let mut budget = attn_budget(over, rate, adaptive, default, target_ms);
         let coop_fits = self.0.coop;
+        let g = nh / nkv;
+        let hper = g.min(32);
+        let bq = 32 / hper;
+        let hgroups = g.div_ceil(hper);
         let run = |q_off: usize, n: usize| -> anyhow::Result<()> {
             let q = q + (4 * nh * hd) as u64 * q_off as u64;
             let out = out + (4 * nh * hd) as u64 * q_off as u64;
@@ -3850,6 +3858,10 @@ impl Backend for Vk {
             if self.0.coop {
                 let name = match hd { 64 => "attn_prefill_64", 128 => "attn_prefill_128", _ => "attn_prefill_256" };
                 self.run(name, &[0, 1], [n.div_ceil(64), nh, 1], &args)
+            } else if self.0.dp_tile {
+                let args: [&dyn Arg; 19] = [&q, &pool_k, &pool_v, &qg, &out, &step, &(n as u32), &(nh as u32), &(nkv as u32), &scale,
+                    &qm, &(mw as u32), &(q_off as u32), &sink, &(win as i32), &page_table, &ring_k, &ring_v, &(page_size as u32)];
+                self.run("attn_prefill_tile", &[0, hd as u32, 1], [n.div_ceil(bq), nkv * hgroups, 1], &args)
             } else {
                 self.run("attn_prefill_dp", &[0, (hd / 32) as u32, 1], [n.div_ceil(4), nh, 1], &args)
             }
@@ -5721,7 +5733,7 @@ mod tests {
                         &[&q_b.addr(), &kc_b.addr(), &vc_b.addr(), &qg_a, &o_ref.addr(), &step_t.addr(), &(t as u32), &(nh as u32), &(nkv as u32), &scale, &qm_a, &mw_a, &0u32, &sink_a, &win]).unwrap();
                     vk.run("attn_prefill_tile", &[0, hd as u32], [t.div_ceil(bq), nkv * hgroups, 1],
                         &[&q_b.addr(), &kc_b.addr(), &vc_b.addr(), &qg_a, &o_got.addr(), &step_t.addr(), &(t as u32), &(nh as u32), &(nkv as u32), &scale, &qm_a, &mw_a,
-                          &(bq as u32), &(hper as u32), &(hgroups as u32), &0u32, &sink_a, &win]).unwrap();
+                          &0u32, &sink_a, &win, &0u64, &0u64, &0u64, &0u32]).unwrap();
                     let r = read_f32(&vk, &o_ref, t * nh * hd);
                     let got = read_f32(&vk, &o_got, t * nh * hd);
                     let max_diff = r.iter().zip(&got).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);

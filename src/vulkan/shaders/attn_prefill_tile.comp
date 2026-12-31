@@ -6,12 +6,13 @@
 layout(local_size_x = 1024) in;
 #include "common.glsl"
 layout(constant_id = 1) const uint HD = 128;  // 64, 128 or 256 (host spec constant)
+layout(constant_id = 2) const bool PAGED = false;  // paged KV pool/ring via page table
 const uint PER = HD / 32;                     // dimensions per lane: 2, 4 or 8
 const uint BK = 8192 / HD;                    // keys per tile: 32, 64 or 128; 32 KB of f16 K plus V
 const uint ROW_U2 = HD / 4;                   // uvec2 (4 f16) per row: 16, 32 or 64
 const float LOG2E = 1.4426950408889634;
 
-layout(push_constant) uniform P { F32 q; U16 kc; U16 vc; F32 qg; F32 o; I32 step; uint t; uint nh; uint nkv; float scale; U32 qm; uint mw; uint bq; uint hper; uint hgroups; uint q_off; F32 sink; int win; } p;
+layout(push_constant) uniform P { F32 q; U16 kc; U16 vc; F32 qg; F32 o; I32 step; uint t; uint nh; uint nkv; float scale; U32 qm; uint mw; uint q_off; F32 sink; int win; U32 page_table; U32 ring_k; U32 ring_v; uint page_size; } p;
 
 // 2048 uvec2 = 8192 f16 values each (16 KB K + 16 KB V = 32 KB LDS).
 shared uvec2 sk[2048u], sv[2048u];
@@ -78,15 +79,16 @@ void main() {
     uint tid = gl_LocalInvocationID.x, task = WARP, lane = LANE;
     uint base = gl_SubgroupInvocationID & ~31u;
     uint g = p.nh / p.nkv;
-    uint kvh = gl_WorkGroupID.y / p.hgroups, head_group = gl_WorkGroupID.y % p.hgroups;
-    uint q0 = gl_WorkGroupID.x * p.bq;
+    uint hper = min(g, 32u), bq = 32u / hper, hgroups = (g + hper - 1u) / hper;
+    uint kvh = gl_WorkGroupID.y / hgroups, head_group = gl_WorkGroupID.y % hgroups;
+    uint q0 = gl_WorkGroupID.x * bq;
     if (q0 >= p.t) return;  // uniform across workgroup
-    uint head_local = task / p.bq, q_local = task % p.bq;
-    uint h = kvh * g + head_group * p.hper + head_local, q = q0 + q_local;
-    bool live = q < p.t && head_local < p.hper && head_group * p.hper + head_local < g;
+    uint head_local = task / bq, q_local = task % bq;
+    uint h = kvh * g + head_group * hper + head_local, q = q0 + q_local;
+    bool live = q < p.t && head_local < hper && head_group * hper + head_local < g;
     uint qr = min(q, p.t - 1u), hr = min(h, p.nh - 1u);
     uint pos0 = uint(p.step.v[0]);
-    uint last_max = pos0 + p.q_off + min(q0 + p.bq, p.t) - 1u;
+    uint last_max = pos0 + p.q_off + min(q0 + bq, p.t) - 1u;
     uint last_q = pos0 + p.q_off + q;
     uint first_min = (p.win > 0 && pos0 + p.q_off + q0 + 1u > uint(p.win))
         ? (pos0 + p.q_off + q0 + 1u - uint(p.win)) : 0u;
@@ -130,7 +132,7 @@ void main() {
         if (has_qm) {
             barrier();
             if (gl_SubgroupID == 0u) {
-                uint mq = (tid < p.bq && q0 + tid < p.t)
+                uint mq = (tid < bq && q0 + tid < p.t)
                     ? ((p.qm.v[(p.q_off + q0 + tid) * p.mw + (k0 >> 7u)] >> ((k0 >> 2u) & 31u)) & qm_tile_mask)
                     : 0u;
                 if (tid < 32u) sqmask[tid] = mq;
@@ -151,8 +153,13 @@ void main() {
             uint c4 = idx & (ROW_U2 - 1u);
             uint k = k0 + r;
             if (k <= last_max) {
-                sk[idx] = ld_tile_k(p.kc, k, kvd, kvo, c4 * 4u, q4_row_stride, q4_head_off);
-                sv[idx] = ld_tile_v(p.vc, k, kvd, kvo, c4 * 4u, q4_row_stride, q4_head_off);
+                uint phys = k;
+                bool rk = false;
+                if (PAGED) kv_resolve(k, uint64_t(p.page_table), p.page_size, phys, rk);
+                U16 kb = p.kc, vb = p.vc;
+                if (PAGED && rk) { kb = U16(uint64_t(p.ring_k)); vb = U16(uint64_t(p.ring_v)); }
+                sk[idx] = ld_tile_k(kb, phys, kvd, kvo, c4 * 4u, q4_row_stride, q4_head_off);
+                sv[idx] = ld_tile_v(vb, phys, kvd, kvo, c4 * 4u, q4_row_stride, q4_head_off);
             } else {
                 sk[idx] = uvec2(0u);
                 sv[idx] = uvec2(0u);
