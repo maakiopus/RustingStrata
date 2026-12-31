@@ -665,6 +665,9 @@ struct Hosting {
     /// configured for this name keep working when another model is loaded.
     #[arg(long)]
     alias: Option<String>,
+    /// Human-readable model name in `/v1/models` for clients that read the llama-swap `name` field [default: none].
+    #[arg(long, value_name = "NAME")]
+    display_name: Option<String>,
     /// Folder for `POST /slots/{id}?action=save|restore` (llama-server's endpoints, admin key): a slot's cached
     /// prompt is written to a file there and read back later, also by another server run of the same model and
     /// `--kv`. Without it the endpoints answer 501.
@@ -4390,6 +4393,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             let waiting = open_conns.clone();
             let stats = std::sync::Arc::new(std::sync::Mutex::new(serve::Stats::default()));
             let (st, a, k, allowed, t0) = (stats.clone(), addr.clone(), keys.clone(), allowed_hosts.clone(), Instant::now());
+            let display_name = host.display_name.clone();
             let extra = std::sync::Arc::new(std::sync::Mutex::new(load.iter().filter(|m| m.section.is_none()).map(|m| m.path.clone()).collect::<Vec<_>>()));
             let offer = std::sync::Arc::new((dir.clone(), model.clone(), extra.clone(), routed.clone(), engine.gpu && !engine.cpu_fallback));
             let (per_key, held) = (host.max_per_key, serve::Open::default());
@@ -4440,7 +4444,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                         Err(e) => say!("{}: {e:#}, keeping the old keys", f.display()),
                     }
                 }
-                let (tx, oc, st, a, k, allowed, held, hub, offer, store) = (tx.clone(), open_conns.clone(), st.clone(), a.clone(), k.clone(), allowed.clone(), held.clone(), hub.clone(), offer.clone(), store.clone());
+                let (tx, oc, st, a, k, allowed, held, hub, offer, store, display_name) = (tx.clone(), open_conns.clone(), st.clone(), a.clone(), k.clone(), allowed.clone(), held.clone(), hub.clone(), offer.clone(), store.clone(), display_name.clone());
                 std::thread::spawn(move || {
                     // The guard of the MCP, sandbox and chat routes (see below). `local`: without keys only this
                     // computer, not through a proxy; `tools_ok`: that, the Host (or a key), an admin key, and JSON for a
@@ -4588,11 +4592,18 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                                 let state = st.lock().unwrap();
                                 (state.model.clone(), state.file.clone(), state.ctx, state.ctx_train, state.efforts.clone())
                             };
-                            let mut data: Vec<_> = m.iter().map(|id| json!({
-                                "id": id, "object": "model", "created": created, "owned_by": "strata",
-                                "reasoning_efforts": efforts,
-                                "meta": {"n_ctx": n_ctx, "n_ctx_train": n_ctx_train, "reasoning_effort": efforts}
-                            })).collect();
+                            let reasoning = efforts.iter().any(|e| e != "none" && e != "off");
+                            let mut data: Vec<_> = m.iter().map(|id| {
+                                let mut model = json!({
+                                    "id": id, "object": "model", "created": created, "owned_by": "strata",
+                                    "reasoning_efforts": efforts,
+                                    "supports_reasoning": reasoning,
+                                    "capabilities": {"reasoning": reasoning},
+                                    "meta": {"n_ctx": n_ctx, "n_ctx_train": n_ctx_train, "reasoning_effort": efforts}
+                                });
+                                if let Some(name) = &display_name { model["name"] = json!(name); }
+                                model
+                            }).collect();
                             // An admin key also sees the other models the server offers, by file name: a chat request
                             // that names one loads it (`Serving::other`). Customer keys may not load models.
                             // ponytail: the folders are read for every list; cache the names if a client polls hard.
@@ -4670,7 +4681,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             });
             let s = Serving { rx: rx.into(), waiting, stop, addr, allowed_hosts, keys, usage, max_tokens: host.max_tokens.unwrap_or(usize::MAX), dir, model: model.clone(), extra,
                 dl: Default::default(), stats, opts: Default::default(), idle: host.auto_unload.map(Duration::from_secs).into(), asleep: Default::default(), parked: Default::default(), alias: host.alias,
-                slot_dir: host.slot_save_path, #[cfg(feature = "cvec")] cvec_on: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(!engine.cvec_off)), #[cfg(feature = "cvec")] cvec_meta: Default::default(), routed, base: engine.clone() };
+                efforts: Default::default(), slot_dir: host.slot_save_path, #[cfg(feature = "cvec")] cvec_on: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(!engine.cvec_off)), #[cfg(feature = "cvec")] cvec_meta: Default::default(), routed, base: engine.clone() };
             // The model to load next and the /api/load request waiting for the outcome (none for --model).
             let mut next = model.map(ModelTarget::file).or(load).map(|p| (p, None));
             // The user's own STRATA_PLE (or --ple, which start put there): the table of a model with no --ple and none chosen on the page.
@@ -4690,7 +4701,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                         Next::Load(p, w) => { *s.asleep.lock().unwrap() = None; (p, Some(w)) }
                         Next::Wake(p) => (p, None),
                         Next::Unload(w) => {
-                            let model = s.asleep.lock().unwrap().as_ref().map(|(t, _)| s.name(t));
+                            let model = s.asleep.lock().unwrap().as_ref().map(|(t, _, _)| s.name(t));
                             send_unload_reply(w, model.as_deref());
                             continue;
                         }
@@ -4772,7 +4783,11 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 match run {
                     Ok((Next::Load(p, w), _)) => next = Some((p, Some(w))),
                     // A chat request named another model. This one comes back with the next chat if that load fails.
-                    Ok((Next::Wake(q), ctx)) => { *s.asleep.lock().unwrap() = Some((target, ctx)); next = Some((q, None)); }
+                    Ok((Next::Wake(q), ctx)) => {
+                        let efforts = s.efforts.lock().unwrap().clone();
+                        *s.asleep.lock().unwrap() = Some((target, ctx, efforts));
+                        next = Some((q, None));
+                    }
                     // `--auto-unload`: `serve_model` has freed the model. Its name stays in the model list, as a chat
                     // loads it again.
                     Ok((Next::Idle, ctx)) => {
@@ -4796,7 +4811,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                         let b = json!({"error": {"message": format!("loading {}: {e:#}", stem(p)), "type": "server_error"}}).to_string();
                         let _ = write!(c, "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 10\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{cors}\r\n{b}", b.len(), cors = serve::cors(&c));
                         let back = s.asleep.lock().unwrap().take();
-                        match back { Some((a, ctx)) => s.sleep(a, ctx), None => s.stats.lock().unwrap().unload(None) }
+                        match back { Some((a, ctx, efforts)) => s.sleep_with(a, ctx, efforts), None => s.stats.lock().unwrap().unload(None) }
                     }
                     Err(e) if w.is_none() => return Err(e),
                     Err(e) => {
@@ -6578,6 +6593,8 @@ struct Serving {
     /// The --model, offered beside the models folder.
     /// `--alias`.
     alias: Option<String>,
+    /// The loaded model's reasoning levels, kept across `--auto-unload` sleep.
+    efforts: std::sync::Mutex<Vec<String>>,
     model: Option<PathBuf>,
     /// GGUF files outside the models folder that `/api/load` was given as `path`, offered until the server stops.
     extra: std::sync::Arc<std::sync::Mutex<Vec<PathBuf>>>,
@@ -6592,8 +6609,8 @@ struct Serving {
     opts: std::sync::Mutex<serde_json::Value>,
     /// `--auto-unload` (or the page's load option): the model is freed after this long without a chat request.
     idle: std::sync::Mutex<Option<Duration>>,
-    /// The model to reload, or to go back to if another load fails, and its effective context limit.
-    asleep: std::sync::Mutex<Option<(ModelTarget, usize)>>,
+    /// The model to reload, or to go back to if another load fails, its effective context limit and reasoning levels.
+    asleep: std::sync::Mutex<Option<(ModelTarget, usize, Vec<String>)>>,
     /// The chat request waiting for a model to load.
     parked: std::sync::Mutex<Option<Queued>>,
     /// `--slot-save-path`.
@@ -6658,7 +6675,7 @@ impl Serving {
             let chat = self.wants_model(&q);
             // The model the request names, else the one `--auto-unload` freed.
             if chat && let Some(p) = self.other(&q, l.as_deref().map(|l| &l.target)).or_else(|| {
-                self.asleep.lock().unwrap().as_ref().filter(|_| l.is_none()).map(|(t, _)| t.clone())
+                self.asleep.lock().unwrap().as_ref().filter(|_| l.is_none()).map(|(t, _, _)| t.clone())
             }) {
                 *self.parked.lock().unwrap() = Some((c, q, i, hold));
                 return Next::Wake(p);
@@ -6674,10 +6691,14 @@ impl Serving {
     /// `--auto-unload` freed `model` (or its load failed after that). It stays in the stats and so in the model list,
     /// as a chat request loads it again.
     fn sleep(&self, model: ModelTarget, ctx: usize) {
+        let efforts = self.efforts.lock().unwrap().clone();
+        self.sleep_with(model, ctx, efforts);
+    }
+    fn sleep_with(&self, model: ModelTarget, ctx: usize, efforts: Vec<String>) {
         let mut st = self.stats.lock().unwrap();
         st.unload(None);
-        (st.model, st.file, st.unloaded, st.ctx) = (Some(self.name(&model)), stem(&model.path), true, ctx);
-        *self.asleep.lock().unwrap() = Some((model, ctx));
+        (st.model, st.file, st.unloaded, st.ctx, st.efforts) = (Some(self.name(&model)), stem(&model.path), true, ctx, efforts.clone());
+        *self.asleep.lock().unwrap() = Some((model, ctx, efforts));
     }
     /// A request for the model that `handle` does not refuse for its Host, key or content type. Only these count as
     /// use for `--auto-unload` and load the freed model again: the page, the stats and the model list do not.
@@ -7324,6 +7345,18 @@ fn serve_model(target: &ModelTarget, mut engine: Engine, s: &Serving, w: &mut Op
     s.stats.lock().unwrap().ctx_train = g.meta.get(&format!("{arch}.context_length")).and_then(|v| v.as_u64());
     let tok = Tokenizer::from_gguf(&g)?;
     let (tpl, jinja) = template(&g, &engine)?;
+    // The Raon GGUF's steering levels, with the default RaonConfig uses when it names none (src/raon/mod.rs:115).
+    let raon_names: Option<Vec<String>> = (arch == rusting_strata::raon::ARCH && g.meta.contains_key("raon1.reasoning_effort.alpha")).then(|| {
+        g.meta.get("raon1.reasoning_effort.names")
+            .and_then(|v| v.as_arr())
+            .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect::<Vec<_>>())
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| ["low".to_string(), "medium".to_string(), "high".to_string()].to_vec())
+    });
+    let effort_template = if own { Template::Xml } else { tpl };
+    let efforts = effort_levels(arch, effort_template, raon_names.as_deref());
+    s.stats.lock().unwrap().efforts = efforts.clone();
+    *s.efforts.lock().unwrap() = efforts;
     // `/api/load` can change `--device` and `--vram-margin` for this model; `ds_env` set what the server started with.
     engine.own_margin()?;
     engine.vision_gpu()?;
@@ -7420,16 +7453,7 @@ fn serve_model(target: &ModelTarget, mut engine: Engine, s: &Serving, w: &mut Op
         st.own = matches!(r, Runner::Own(_));
         gpu_stats(&r, &mut st);
     }
-    let mut l = Loaded { r, tok: &tok, tpl: if _own.is_some() { Template::Xml } else { tpl }, jinja: jinja.as_ref(), name: name.clone(), target: target.clone() };
-    // The Raon GGUF's steering levels, with the default RaonConfig uses when it names none (src/raon/mod.rs:115).
-    let raon_names: Option<Vec<String>> = (arch == rusting_strata::raon::ARCH && g.meta.contains_key("raon1.reasoning_effort.alpha")).then(|| {
-        g.meta.get("raon1.reasoning_effort.names")
-            .and_then(|v| v.as_arr())
-            .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect::<Vec<_>>())
-            .filter(|n| !n.is_empty())
-            .unwrap_or_else(|| ["low".to_string(), "medium".to_string(), "high".to_string()].to_vec())
-    });
-    s.stats.lock().unwrap().efforts = effort_levels(arch, l.tpl, raon_names.as_deref());
+    let mut l = Loaded { r, tok: &tok, tpl: effort_template, jinja: jinja.as_ref(), name: name.clone(), target: target.clone() };
     say!("loaded {}", l.name);
     if let Some(mut w) = w.take() {
         let b = json!({"loaded": l.name}).to_string();
@@ -7740,7 +7764,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
             let efforts = s.stats.lock().unwrap().efforts.clone();
             let models: Vec<_> = s.models().into_iter().map(|(id, target, n)| {
                 let p = &target.path;
-                let unloaded = asleep.as_ref().is_some_and(|(a, _)| a.same(&target));
+                let unloaded = asleep.as_ref().is_some_and(|(a, _, _)| a.same(&target));
                 let image = match e.aux.iter().find(|(k, _)| same_file(k, p)).and_then(|(_, a)| a.0.as_ref()) {
                     Some(m) => m.as_os_str() != "none",
                     None => s.engine_for(&target, e).mmproj_for(p).is_some(),

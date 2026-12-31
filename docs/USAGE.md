@@ -473,6 +473,7 @@ flags work with the Qwen-family models only.
 | `--max-body MIB` | 8 | Largest HTTP request body in MiB (saved chats and sandbox files keep at least 256 / 48 MiB). |
 | `--auto-unload SECONDS` | never | Frees the model after this time without a chat request. |
 | `--alias NAME` | the file name | Model name in `/v1/models` and in the replies. |
+| `--display-name NAME` | none | Display name in `/v1/models` (`name`) for llama-swap-style discovery. |
 | `--no-webui` | off | Serves only the API. `/` answers `404`. |
 | `--cors-origin LIST` | none | Origins whose pages may call the server from a browser, or `*`. |
 | `--allowed-hosts LIST` | `STRATA_ALLOWED_HOSTS` | Allows a LAN name such as `ai-server.lan` when bound to `0.0.0.0`. |
@@ -580,7 +581,7 @@ ANTHROPIC_BASE_URL=http://127.0.0.1:8080 ANTHROPIC_API_KEY=secret ANTHROPIC_MODE
 |---|---|
 | `POST /v1/chat/completions` | OpenAI chat completions, streamed or not. |
 | `GET /v1/models/{id}` | One model visible to this key, or 404. Percent-encode the ID in the path (`%20` for a space, `%25` for a literal percent sign). |
-| `GET /v1/models` | The loaded model first, then every other model the chat page offers. |
+| `GET /v1/models` | The loaded model first, then every other model the chat page offers. The loaded model carries `reasoning_efforts`, `supports_reasoning`, `capabilities.reasoning`, and `name` when `--display-name` is set. |
 | `POST /v1/messages` | Anthropic Messages API: text, `tool_use` and `tool_result` blocks, the key in `x-api-key`. |
 | `POST /v1/messages/count_tokens` | Token count of a Messages request. |
 | `GET /props` | As llama-server: `default_generation_settings.n_ctx`, `n_ctx_train`, `model_alias`, `total_slots`. |

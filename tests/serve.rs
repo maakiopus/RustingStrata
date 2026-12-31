@@ -2609,6 +2609,10 @@ fn write_tiny_qwen3(path: &std::path::Path) {
 }
 
 fn with_tiny_server(test: impl FnOnce(&dyn Fn(&str, &str, &str) -> String)) {
+    with_tiny_server_args(&[], test);
+}
+
+fn with_tiny_server_args(extra_args: &[&str], test: impl FnOnce(&dyn Fn(&str, &str, &str) -> String)) {
     use serde_json::Value;
     use std::{fs, io::{self, ErrorKind, Read, Write}, net::{SocketAddr, TcpListener, TcpStream}, path::PathBuf,
         process::{Child, Command, Stdio}, time::{Duration, Instant, SystemTime, UNIX_EPOCH}};
@@ -2654,6 +2658,7 @@ fn with_tiny_server(test: impl FnOnce(&dyn Fn(&str, &str, &str) -> String)) {
         let addr = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
         let mut child = TestChild(Command::new(env!("CARGO_BIN_EXE_rustingstrata"))
             .args(["serve", "--model", "test.gguf", "--models-dir", ".", "--addr", &addr.to_string(), "--ctx", "4096", "--threads", "2"])
+            .args(extra_args)
             .current_dir(&dir.0).env("XDG_DATA_HOME", &dir.0).env("XDG_CACHE_HOME", &dir.0).env("RAYON_NUM_THREADS", "2")
             .env_remove("STRATA_API_KEY").env("NO_COLOR", "1").stdout(Stdio::null())
             .stderr(fs::File::create(&log).unwrap()).spawn().unwrap());
@@ -2698,6 +2703,44 @@ fn serve_models_lists_reasoning_efforts_for_loaded_model() {
         // llama-swap reads the top-level field. Keep the existing metadata in sync.
         assert_eq!(model["reasoning_efforts"], json!(["none", "high"]));
         assert_eq!(model["meta"]["reasoning_effort"], model["reasoning_efforts"]);
+        assert_eq!(model["supports_reasoning"], json!(true));
+        assert_eq!(model["capabilities"]["reasoning"], json!(true));
+        assert!(model.get("name").is_none());
+    });
+}
+
+#[test]
+fn serve_models_keeps_reasoning_after_auto_unload() {
+    use serde_json::{Value, json};
+
+    with_tiny_server_args(&["--auto-unload", "1"], |send| {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let stats: Value = serde_json::from_str(&send("GET", "/api/stats", "")).unwrap();
+            if stats["unloaded"] == json!(true) { break; }
+            assert!(std::time::Instant::now() < until, "model did not auto-unload: {stats}");
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        let body = send("GET", "/v1/models", "");
+        let list: Value = serde_json::from_str(&body).unwrap_or_else(|e| panic!("/v1/models: {e}\n{body}"));
+        let model = list["data"].as_array().unwrap().iter()
+            .find(|m| m["id"] == "test").expect("unloaded test model stays listed");
+        assert_eq!(model["supports_reasoning"], json!(true));
+        assert_eq!(model["capabilities"]["reasoning"], json!(true));
+        assert_eq!(model["reasoning_efforts"], json!(["none", "high"]));
+    });
+}
+
+#[test]
+fn serve_models_lists_display_name_for_discovery() {
+    use serde_json::{Value, json};
+
+    with_tiny_server_args(&["--display-name", "Qwen4 Swift IQ3"], |send| {
+        let body = send("GET", "/v1/models", "");
+        let list: Value = serde_json::from_str(&body).unwrap_or_else(|e| panic!("/v1/models: {e}\n{body}"));
+        let model = list["data"].as_array().unwrap().iter()
+            .find(|m| m["id"] == "test").expect("loaded test model");
+        assert_eq!(model["name"], json!("Qwen4 Swift IQ3"));
     });
 }
 
