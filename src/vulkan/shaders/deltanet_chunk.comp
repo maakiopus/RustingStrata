@@ -4,8 +4,8 @@
 // full sequence for one value head `vh` and 32 state rows `jb..jb+31`. Each lane holds 16 state floats of its row:
 // the two 8-float pieces of the 16-lane layout (lanes s and s + 8) in four vec4 registers, and combines the two
 // pieces before the 4/2/1 butterfly, so the floating-point reduction order is bit-identical to 16 lanes per row
-// while using half the shuffles and half the K/Q staging work. Cooperatively stages 16 tokens of K, Q, V, exp2(g),
-// beta into ~18.5 KB LDS (3 WGs/CU on RDNA2).
+// while using half the shuffles and half the K/Q staging work. Stages 16 tokens of K and Q in 16 KB LDS (4 WGs/CU);
+// V reads from the cached y rows and each lane holds the chunk's exp2(g)/beta for its token slot, shuffled in.
 layout(local_size_x = 256) in;
 #include "common.glsl"
 layout(buffer_reference, std430, buffer_reference_align = 16) buffer FV4 { vec4 v[]; };
@@ -17,12 +17,11 @@ layout(push_constant) uniform P {
 
 const float LOG2E = 1.4426950408889634;
 
-// ~18.5 KB LDS: 3 WGs/CU on RDNA2.
+// 16 KB LDS: 4 WGs/CU on RDNA2 (K and Q only).
 shared vec4 sk[16u * 32u];     // 8192 B
 shared vec4 sq[16u * 32u];     // 8192 B
-shared float sv[16u * 32u];    // 2048 B
-shared float sdecay[16u];      // 64 B
-shared float sbeta[16u];       // 64 B
+
+float shfl32(float v, uint src) { return W64 ? subgroupShuffle(v, (gl_SubgroupInvocationID & ~31u) | src) : subgroupShuffle(v, src); }
 
 void main() {
     uint tid = gl_LocalInvocationID.x;
@@ -58,32 +57,30 @@ void main() {
         uint n = min(16u, p.T - t0);
         barrier();
 
-        // Cooperatively stage K, Q, V, exp2(g), beta for n <= 16 tokens.
+        // Cooperatively stage K and Q for n <= 16 tokens.
         for (uint i = tid; i < n * 32u; i += 256u) {
             uint u = i >> 5u, c4 = i & 31u;
             uint yt4 = (t0 + u) * ych4;
             sk[i] = y4.v[yt4 + k_off4 + c4];
             if (has_o) sq[i] = y4.v[yt4 + q_off4 + c4];
         }
-        for (uint i = tid; i < n * 32u; i += 256u) {
-            uint u = i >> 5u, c = i & 31u;
-            sv[i] = p.y.v[(t0 + u) * p.ych + v_off + c];
-        }
-        if (tid < n) {
-            float gv = p.g.v[(t0 + tid) * p.nv + vh];
-            float bv = p.beta.v[(t0 + tid) * p.nv + vh];
+        float dec_reg = 0.0, beta_reg = 0.0;
+        if (lane < n) {
+            float gv = p.g.v[(t0 + lane) * p.nv + vh];
+            float bv = p.beta.v[(t0 + lane) * p.nv + vh];
             if (has_dtb) {
                 gv = softplus(gv + dtb_v) * ga_v;
                 bv = sigmoid(bv);
             }
-            sdecay[tid] = exp2(gv * LOG2E);
-            sbeta[tid] = bv;
+            dec_reg = exp2(gv * LOG2E);
+            beta_reg = bv;
         }
         barrier();
 
         for (uint u = 0u; u < n; u++) {
             uint b = u * 32u;
-            float decay = sdecay[u], bt = sbeta[u], vt = sv[b + jl];
+            float decay = shfl32(dec_reg, u), bt = shfl32(beta_reg, u);
+            float vt = p.y.v[(t0 + u) * p.ych + v_off + jl];
             vec4 k0a = sk[b + s], k0b = sk[b + s + 8u];
             vec4 k1a = sk[b + 16u + s], k1b = sk[b + 24u + s];
             r0a *= decay; r0b *= decay; r1a *= decay; r1b *= decay;
