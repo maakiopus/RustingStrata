@@ -17,6 +17,9 @@ void main() {
     float v[8], mx = 0.0;
     [[unroll]] for (uint j = 0u; j < 8u; j++) v[j] = 0.0;
     if (live) {
+        // Exact power-of-two reciprocals for the supported hc 1, 2, 4: no unrefined GLSL division.
+        float inv_hc = p.hc == 1u ? 1.0 : p.hc == 2u ? 0.5 : p.hc == 4u ? 0.25 : 0.0;
+        bool pow2_hc = inv_hc != 0.0;
         FV4 r4 = FV4(uint64_t(p.r)), w4 = FV4(uint64_t(p.w)), g4 = FV4(uint64_t(p.g)), o4 = FV4(uint64_t(p.out_));
         for (uint s = 0u; s < p.hc; s++) {
             uint off = b + s * p.n;
@@ -30,15 +33,17 @@ void main() {
             float gv[8] = float[8](ga.x, ga.y, ga.z, ga.w, gb.x, gb.y, gb.z, gb.w);
             [[unroll]] for (uint j = 0u; j < 8u; j++) {
                 float ov = rv[j] * sc * wv[j];
-                v[j] += fdiv(ov * sigmoid(gv[j]), float(p.hc));
+                float qv = ov * sigmoid(gv[j]);
+                // Dividing by a power of two is exact scaling: same bits as fdiv, without the Newton step.
+                v[j] += pow2_hc ? qv * inv_hc : fdiv(qv, float(p.hc));
             }
         }
-        [[unroll]] for (uint j = 0u; j < 8u; j++) mx = max(mx, abs(v[j]));
         uint oo = (t * p.n + i) >> 2u;
         o4.v[oo] = vec4(v[0], v[1], v[2], v[3]);
         o4.v[oo + 1u] = vec4(v[4], v[5], v[6], v[7]);
     }
     if (uint64_t(p.xq) == 0ul) return;
+    [[unroll]] for (uint j = 0u; j < 8u; j++) mx = max(mx, abs(v[j]));
     mx = max(mx, subgroupShuffleXor(mx, 1u));
     mx = max(mx, subgroupShuffleXor(mx, 2u));
     float dd = rcp_d(mx, 127.0), id = mx > 0.0 ? rcp_d(127.0, mx) : 0.0;

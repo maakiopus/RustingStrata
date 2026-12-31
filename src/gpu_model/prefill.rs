@@ -1313,7 +1313,8 @@ impl GpuModel<'_> {
                     if il == c.n_layer && !*MTP_FILL_FULL {
                         if let (Some(a), Some(b)) = (qsa, &self.qsa) {
                             let ik = at(l.c);
-                            g.gemm_dense(&a.kp, t, h, ne, ik, super::QSA_D, 0)?;
+                            let kp_act = if g.int8_gemm(a.kp.ty) { sx } else { 0 };
+                            g.gemm_dense(&a.kp, t, h, ne, ik, super::QSA_D, kp_act)?;
                             g.qsa_pool(ik, b.ring[self.cur].addr() + a.ring, a.pool[self.cur].addr(), a.kn.ptr,
                                        step, t, c.n_rot, c.rope_base, eps, 0)?;
                         }
@@ -1330,7 +1331,8 @@ impl GpuModel<'_> {
                         (Some(a), Some(b)) => {
                             let (ik, iq, iqn) = (at(l.c), at(l.c + n * super::QSA_D), at(l.c + n * (1 + super::QSA_H) * super::QSA_D));
                             let (dq, nq) = (super::QSA_D, super::QSA_H * super::QSA_D);
-                            g.gemm_dense(&a.kp, t, h, ne, ik, dq, 0)?;
+                            let kp_act = if g.int8_gemm(a.kp.ty) { sx } else { 0 };
+                            g.gemm_dense(&a.kp, t, h, ne, ik, dq, kp_act)?;
                             g.gemm_dense(&a.qp, t, h, ne, iq, nq, SAME_X)?;
                             // A sliding K/V window (`kv_reserve`): `step` holds rows, so the pool's RoPE turns by row + `kd`.
                             g.qsa_pool(ik, b.ring[self.cur].addr() + a.ring, a.pool[self.cur].addr(), a.kn.ptr, step, t, c.n_rot, c.rope_base, eps, kd)?;
@@ -1709,7 +1711,12 @@ impl GpuModel<'_> {
                             let out = &mut cpu_out;
                             sc.spawn(move |_| *out = Some((crate::cpu_moe::expert_rows(m, il, hs, pairs), start.elapsed())));
                         }
-                        let mut gate_flags = MOE_GATE_X;
+                        // Vulkan has one q8 scratch: the first expert gate reuses h's q8 from the router/shared
+                        // gate; after a down GEMM overwrites it, SAME_X makes each step quantize hx again (still
+                        // correct). HIP/CUDA keep a separate gate cache whose first use must clear. Rotated files
+                        // read a fresh hr, so the first call must invalidate.
+                        let gate_same = rot.is_none() && g.name() == "vulkan";
+                        let mut gate_flags = MOE_GATE_X | if gate_same { SAME_X } else { 0 };
                         pp.mark(&**g, pf_prof::MOE_SETUP)?;
                         for (s, ((_, cp), (gu, downs))) in steps.iter().zip(&spans).enumerate() {
                             // Step s runs staged group s - 2: an early one waits for its copy mark.
