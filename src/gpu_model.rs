@@ -1085,6 +1085,11 @@ pub struct GpuModel<'a> {
     use_tick: u64,
     /// Optional disk path for persisting `parked` / `saved` conversation states across restarts (Warm Start).
     pub prompt_cache_path: Option<std::path::PathBuf>,
+    /// An existing single-file cache was loaded and may be adopted once by the first session switch (upgrade path).
+    prompt_cache_legacy_ready: bool,
+    /// A legacy slot was just adopted by a session; block disk persistence until the first `cache_begin` drops any
+    /// legacy parked states that did not match that session's prompt.
+    prompt_cache_adopting: bool,
     /// Resolved K/V cache mode identifiers (`STRATA_KV_K`/`STRATA_KV_V`, e.g. `("q4", "turbo4")`): part of the cache
     /// compatibility identity so a q4 and a turbo4 state never share a fingerprint merely because their row widths match.
     pub kv_kind: (String, String),
@@ -2861,7 +2866,7 @@ impl<'a> GpuModel<'a> {
                       kv_win: if grow { vec![0; ns] } else { vec![] }, kv_drop: if grow { vec![0; ns] } else { vec![] },
                       kv_window_on: std::env::var_os("STRATA_KV_WINDOW").is_some_and(|v| v != "0"), rows: vec![], row_keys: HashMap::new(), row_tokens: 0, cpu_frac: 0.5, cpu_unsampled: 0, kv_stage, pinned_host, hand: Vec::new(), stream: dense_stream, ledger, host_kv_bytes: kv_mapped_host, paged_kv_pinned_bytes, kvrt, ptables, kv_pl,
                       kv_replacements: Vec::new(), #[cfg(test)] kv_resize_fault: None,
-                      kv_kind: kv_kind(), prompt_cache_dirty: false, adapter_identity: Default::default() })
+                      kv_kind: kv_kind(), prompt_cache_dirty: false, prompt_cache_legacy_ready: false, prompt_cache_adopting: false, adapter_identity: Default::default() })
     }
 
     /// Dense streaming configuration, synchronization, memory, and timing telemetry when active.
@@ -4839,6 +4844,7 @@ impl<'a> GpuModel<'a> {
     }
 
     fn persist_parked(&mut self) {
+        if self.prompt_cache_adopting { return; }
         if self.prompt_cache_path.is_some() {
             if let Err(e) = self.save_prompt_cache() {
                 crate::say!("warning: could not save prompt cache: {e:#}");
@@ -4848,6 +4854,7 @@ impl<'a> GpuModel<'a> {
 
     /// Snapshot the current saved state into `parked` and persist to `prompt_cache_path` (Warm Start).
     pub fn sync_saved_to_prompt_cache(&mut self) -> anyhow::Result<()> {
+        if self.prompt_cache_adopting { return Ok(()); }
         let Some(path) = &self.prompt_cache_path else { return Ok(()) };
         if self.tail().drafts_off.is_some() { return Ok(()) }
         if !self.prompt_cache_dirty && !self.saved_ids.is_empty()
@@ -5029,6 +5036,7 @@ impl<'a> GpuModel<'a> {
         }
         let loaded = self.read_states(path)?;
         self.prompt_cache_path = Some(path.to_path_buf());
+        self.prompt_cache_legacy_ready = !loaded.is_empty();
         let mut total_toks = 0usize;
         let mut total_bytes = 0usize;
         for pk in loaded.into_iter().rev() {
@@ -5046,6 +5054,197 @@ impl<'a> GpuModel<'a> {
             );
         }
         Ok(())
+    }
+
+    /// Switch the persistent prompt-cache slot to `path` (one per OpenCode session), saving the outgoing session
+    /// first. An existing single-file cache is adopted once by the first session switch so an active conversation
+    /// survives the upgrade; no disk write happens while adopting until `cache_begin` drops unmatched legacy states.
+    /// Otherwise clear the old slot and load this session's longest state (plus its prefix stash if it fits).
+    pub fn switch_prompt_cache_slot(&mut self, path: &std::path::Path, legacy_base: &std::path::Path) -> anyhow::Result<()> {
+        ensure!(self.stream.is_none(), "--prompt-cache is not supported with dense layer streaming");
+        ensure!(self.rpc.is_empty(), "--prompt-cache does not work with --rpc");
+        if self.prompt_cache_path.as_deref() == Some(path) { return Ok(()); }
+        let was_adopting = self.prompt_cache_adopting;
+        if was_adopting {
+            self.clear_prompt_cache_slot_state();
+        } else if self.prompt_cache_path.is_some() {
+            if let Err(e) = self.sync_saved_to_prompt_cache() {
+                crate::say!("warning: could not save outgoing prompt cache: {e:#}");
+            }
+        }
+        let adopt = self.prompt_cache_legacy_ready
+            && self.prompt_cache_path.as_deref() == Some(legacy_base)
+            && path != legacy_base && !path.exists();
+        if adopt {
+            self.prompt_cache_legacy_ready = false;
+            self.prompt_cache_adopting = true;
+            self.checkpoints.clear();
+            self.prompt_cache_path = Some(path.to_path_buf());
+            self.prompt_cache_dirty = true;
+            crate::detail!("prompt cache: adopted legacy states into session slot {}", path.display());
+            return Ok(());
+        }
+        self.prompt_cache_legacy_ready = false;
+        self.prompt_cache_path = None;
+        self.prompt_cache_dirty = false;
+        self.prompt_cache_adopting = false;
+        self.clear_prompt_cache_slot_state();
+        let states = if path.exists() {
+            match self.read_best_states(path) {
+                Ok(v) => v,
+                Err(e) => {
+                    // Keep the path bound so a successful prefill can overwrite the bad file and heal it.
+                    self.prompt_cache_path = Some(path.to_path_buf());
+                    return Err(e);
+                }
+            }
+        } else { Vec::new() };
+        self.parked = states;
+        self.prompt_cache_path = Some(path.to_path_buf());
+        Ok(())
+    }
+
+    /// Clear the current slot's saved/checkpoint state (and parked states) without touching GPU KV: the next
+    /// `cache_begin` either restores a state from the new session file or resets the slot.
+    fn clear_prompt_cache_slot_state(&mut self) {
+        let mut p = Some(&mut *self);
+        while let Some(q) = p {
+            q.saved_ids.clear();
+            q.saved_pos = 0;
+            q.reply_base.clear();
+            q.reply_mark = 0;
+            q.reply_kept = false;
+            q.checkpoints.clear();
+            q.parked.clear();
+            q.prompt_cache_legacy_ready = false;
+            q.prompt_cache_adopting = false;
+            p = q.next.as_deref_mut();
+        }
+    }
+
+    /// Read a session file's longest state (latest conversation) and prefix stashes that fit `cache_ram`.
+    /// Metadata is scanned first, so switching slots reads only the chosen states' bytes.
+    fn read_best_states(&self, path: &std::path::Path) -> anyhow::Result<Vec<Parked>> {
+        self.read_best_states_from(path).map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))
+    }
+
+    fn read_best_states_from(&self, path: &std::path::Path) -> anyhow::Result<Vec<Parked>> {
+        use std::io::{Read, Seek, SeekFrom};
+        struct PartLoc { ple_prev: [i64; 2], slot: Vec<(u64, usize)>, kv: Vec<(u64, usize)> }
+        struct EntryLoc { cvec: bool, owner: u64, ids: Vec<u32>, sys: bool, parts: Vec<PartLoc>, bytes: usize }
+        let mut f = std::fs::File::open(path)?;
+        let file_len = f.metadata()?.len();
+        let mut magic = [0u8; 8];
+        f.read_exact(&mut magic)?;
+        ensure!(&magic == b"STRATAPC", "not a prompt cache file");
+        let mut u4 = [0u8; 4];
+        let mut u8b = [0u8; 8];
+        f.read_exact(&mut u4)?;
+        let ver = u32::from_le_bytes(u4);
+        ensure!(ver == PROMPT_CACHE_VERSION,
+            "prompt cache version {ver} is not compatible (expected {PROMPT_CACHE_VERSION}), use a new cache path");
+        f.read_exact(&mut u8b)?;
+        let fp = u64::from_le_bytes(u8b);
+        ensure!(fp == self.prompt_cache_fingerprint(), "prompt cache fingerprint mismatch (model, --lora, --ctx, --kv, --control-vector, device split or drafts on/off changed)");
+        f.read_exact(&mut u4)?;
+        let n_entries = u32::from_le_bytes(u4) as usize;
+        ensure!(n_entries <= 64, "too many prompt cache entries");
+        let n_parts_expected = self.parts().count();
+        let mut entries = Vec::with_capacity(n_entries);
+        for _ in 0..n_entries {
+            let mut b = [0u8; 1];
+            f.read_exact(&mut b)?;
+            ensure!(b[0] <= 1, "corrupt prompt cache cvec flag");
+            let cvec = b[0] != 0;
+            f.read_exact(&mut u8b)?;
+            let owner = u64::from_le_bytes(u8b);
+            f.read_exact(&mut u4)?;
+            let n_ids = u32::from_le_bytes(u4) as usize;
+            if n_ids == 0 || n_ids > self.ctx { bail!("cached sequence length {n_ids} is not in 1..={} (--ctx)", self.ctx); }
+            let mut ids = Vec::with_capacity(n_ids);
+            for _ in 0..n_ids {
+                f.read_exact(&mut u4)?;
+                ids.push(u32::from_le_bytes(u4));
+            }
+            f.read_exact(&mut u4)?;
+            let sys = u32::from_le_bytes(u4) != 0;
+            f.read_exact(&mut u4)?;
+            let n_parts = u32::from_le_bytes(u4) as usize;
+            ensure!(n_parts == n_parts_expected, "prompt cache part count {n_parts} != {n_parts_expected}");
+            let mut parts = Vec::with_capacity(n_parts);
+            for _ in 0..n_parts {
+                f.read_exact(&mut u8b)?;
+                let p0 = i64::from_le_bytes(u8b);
+                f.read_exact(&mut u8b)?;
+                let p1 = i64::from_le_bytes(u8b);
+                f.read_exact(&mut u4)?;
+                let n_slot = u32::from_le_bytes(u4) as usize;
+                ensure!((n_slot as u64).saturating_mul(8) <= file_len, "corrupt prompt cache slot count");
+                let mut slot = Vec::with_capacity(n_slot.min(1024));
+                for _ in 0..n_slot {
+                    f.read_exact(&mut u8b)?;
+                    let len = u64::from_le_bytes(u8b);
+                    let off = f.stream_position()?;
+                    ensure!(off.checked_add(len).is_some_and(|end| end <= file_len), "truncated or corrupt");
+                    f.seek(SeekFrom::Current(len as i64))?;
+                    slot.push((off, usize::try_from(len)?));
+                }
+                f.read_exact(&mut u4)?;
+                let n_kv = u32::from_le_bytes(u4) as usize;
+                ensure!((n_kv as u64).saturating_mul(8) <= file_len, "corrupt prompt cache kv count");
+                let mut kv = Vec::with_capacity(n_kv.min(1024));
+                for _ in 0..n_kv {
+                    f.read_exact(&mut u8b)?;
+                    let len = u64::from_le_bytes(u8b);
+                    let off = f.stream_position()?;
+                    ensure!(off.checked_add(len).is_some_and(|end| end <= file_len), "truncated or corrupt");
+                    f.seek(SeekFrom::Current(len as i64))?;
+                    kv.push((off, usize::try_from(len)?));
+                }
+                parts.push(PartLoc { ple_prev: [p0, p1], slot, kv });
+            }
+            let bytes = parts.iter().map(|p| p.slot.iter().chain(&p.kv).map(|&(_, n)| n).sum::<usize>()).sum();
+            entries.push(EntryLoc { cvec, owner, ids, sys, parts, bytes });
+        }
+        let Some((best, _)) = entries.iter().enumerate().fold(None, |best: Option<(usize, usize)>, (i, e)| {
+            match best {
+                Some((_, n)) if e.ids.len() <= n => best,
+                _ => Some((i, e.ids.len())),
+            }
+        }) else { return Ok(Vec::new()) };
+        let longest = entries[best].ids.len();
+        // Keep the longest state, plus any shorter prefix states (kept-reply history stash) that fit cache_ram.
+        let cap = self.cache_ram.max(entries[best].bytes);
+        let mut chosen = vec![best];
+        let mut total = entries[best].bytes;
+        for (i, e) in entries.iter().enumerate() {
+            if i == best || e.ids.len() >= longest || !entries[best].ids.starts_with(&e.ids) { continue; }
+            if let Some(next) = total.checked_add(e.bytes).filter(|&n| n <= cap) {
+                total = next;
+                chosen.push(i);
+            }
+        }
+        let mut f = std::fs::File::open(path)?;
+        let mut read_at = |off: u64, len: usize| -> anyhow::Result<Vec<u8>> {
+            f.seek(SeekFrom::Start(off))?;
+            let mut buf = vec![0u8; len];
+            f.read_exact(&mut buf)?;
+            Ok(buf)
+        };
+        let mut states = Vec::with_capacity(chosen.len());
+        for i in chosen {
+            let e = &entries[i];
+            let mut parts = Vec::with_capacity(e.parts.len());
+            for p in &e.parts {
+                let mut slot = Vec::with_capacity(p.slot.len());
+                for &(off, len) in &p.slot { slot.push(read_at(off, len)?); }
+                let mut kv = Vec::with_capacity(p.kv.len());
+                for &(off, len) in &p.kv { kv.push(read_at(off, len)?); }
+                parts.push(PartCopy { ple_prev: p.ple_prev, slot, kv });
+            }
+            states.push(Parked { ids: e.ids.clone(), owner: e.owner, parts, sys: e.sys, cvec: e.cvec });
+        }
+        Ok(states)
     }
 
     /// The states in a file of `write_states`; refused when `prompt_cache_identity` differs.

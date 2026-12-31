@@ -2338,6 +2338,47 @@ fn prompt_cache_path(cache: &Path, model: &Path) -> PathBuf {
     cache.join(format!("{safe}-{hash:016x}.stratapc"))
 }
 
+/// Per-session prompt-cache slot next to `base`'s model file. The slot hash includes the API-key owner and the
+/// OpenCode session id, so sessions never share a file and one key cannot pick another key's slot.
+fn prompt_cache_session_path(base: &Path, key_id: u64, session: &str) -> PathBuf {
+    let mut key = Vec::with_capacity(8 + session.len());
+    key.extend_from_slice(&key_id.to_le_bytes());
+    key.extend_from_slice(session.as_bytes());
+    let tag = rusting_strata::gguf::fnv1a64(&key);
+    let stem = base.file_stem().map(|s| s.to_string_lossy().into_owned()).filter(|s| !s.is_empty()).unwrap_or_else(|| "prompt".into());
+    let name = format!("{stem}-s{tag:016x}.stratapc");
+    base.parent().map(|p| p.join(&name)).unwrap_or_else(|| PathBuf::from(name))
+}
+
+/// Maximum session prompt-cache files kept beside a model's base cache file (oldest mtime evicted on a new session).
+const MAX_SESSION_CACHE_SLOTS: usize = 8;
+
+/// Keep the newest `keep` session cache slots for `base`, deleting older ones. Only files named
+/// `<base stem>-s<16 hex>.stratapc` are considered.
+fn prune_session_cache_slots(base: &Path, keep: usize) {
+    let dir = base.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    let Some(stem) = base.file_stem().map(|s| s.to_string_lossy().into_owned()) else { return };
+    let prefix = format!("{stem}-s");
+    let mut files: Vec<(std::time::SystemTime, PathBuf)> = std::fs::read_dir(dir).into_iter().flatten().flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_str()?.to_string();
+            let tag = name.strip_prefix(&prefix)?.strip_suffix(".stratapc")?;
+            if tag.len() != 16 || !tag.bytes().all(|b| b.is_ascii_hexdigit()) { return None; }
+            let mtime = e.metadata().and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH);
+            Some((mtime, e.path()))
+        })
+        .collect();
+    if files.len() <= keep { return; }
+    files.sort_by(|a, b| b.0.cmp(&a.0));
+    for (_, path) in files.into_iter().skip(keep) {
+        if let Err(e) = std::fs::remove_file(&path) {
+            say!("warning: could not prune old session prompt cache {}: {e}", path.display());
+        } else {
+            say!("prompt cache: pruned old session slot {}", path.display());
+        }
+    }
+}
+
 /// The calibration file at `path`, or null when it was measured on another file with the model's name (`warn` says so).
 fn read_calibration(model: &Path, path: &Path, backend: &str, warn: bool) -> serde_json::Value {
     let v: serde_json::Value = std::fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
@@ -7723,7 +7764,7 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
         Ok(write!(w, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{cors}\r\n{b}", b.len(), cors = serve::cors(w))?)
     };
     // A malformed request gets a 400 (best effort: the client may be gone) and is still logged.
-    let serve::Request { method, path, host, auth, json, form, body, .. } = match q {
+    let serve::Request { method, path, host, auth, session, json, form, body, .. } = match q {
         Ok(q) => q,
         Err(err) => {
             let _ = send(&mut w, "400 Bad Request", json!({"error": {"message": format!("{err:#}"), "type": "invalid_request_error"}}));
@@ -8069,6 +8110,22 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                 Ok(q) => q,
                 Err(err) => return send(&mut w, "400 Bad Request", json!({"error": {"message": format!("{err:#}"), "type": "invalid_request_error"}})),
             };
+            // OpenCode sessions get their own persistent prompt-cache slot; switching saves the outgoing session
+            // and restores the incoming one before the prefill looks for a reusable prefix.
+            if let (Runner::Gpu(g), Some(cache_base)) = (&mut *r, e.prompt_cache.as_deref().map(|p| prompt_cache_path(p, &l.target.path))) {
+                let slot = if session.is_empty() { cache_base.clone() } else { prompt_cache_session_path(&cache_base, who.id, &session) };
+                let new_slot = !session.is_empty() && !slot.exists();
+                if let Err(err) = g.switch_prompt_cache_slot(&slot, &cache_base) {
+                    say!("warning: could not switch prompt cache slot {}: {err:#}", slot.display());
+                }
+                // Prune after the outgoing slot was saved, so an old active session cannot be deleted before sync.
+                if new_slot { prune_session_cache_slots(&cache_base, MAX_SESSION_CACHE_SLOTS.saturating_sub(1)); }
+            } else if !session.is_empty() && e.prompt_cache.is_some() && matches!(&*r, Runner::Slot(_)) {
+                static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                if !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    say!("warning: OpenCode session cache slots need --parallel 1; this server shares the base prompt cache");
+                }
+            }
             req.default_effort(e.reasoning_effort.as_deref());
             // Qwen4 reads the effort level itself; "off" turns its thinking off.
             let (tpl, think) = tpl.with_effort(req.reasoning_effort.as_deref(), req.think);
@@ -10572,7 +10629,7 @@ mod effort_levels_tests {
 
 #[cfg(test)]
 mod prompt_cache_path_tests {
-    use super::{Cli, Cmd, prompt_cache_path};
+    use super::{Cli, Cmd, MAX_SESSION_CACHE_SLOTS, prompt_cache_path, prompt_cache_session_path, prune_session_cache_slots};
     use clap::Parser;
     use std::path::{Path, PathBuf};
 
@@ -10625,6 +10682,46 @@ mod prompt_cache_path_tests {
             prompt_cache_path(&no_ext, Path::new("/models/Qwen3-8B-Q4_K_M.gguf")),
             no_ext
         );
+    }
+
+    #[test]
+    fn session_cache_pruning_keeps_newest_and_ignores_other_files() {
+        let dir = std::env::temp_dir().join(format!("strata_pc_prune_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let base = dir.join("model-abc.stratapc");
+        let mut slots = vec![];
+        for i in 0..MAX_SESSION_CACHE_SLOTS + 2 {
+            let p = dir.join(format!("model-abc-s{:016x}.stratapc", i + 1));
+            std::fs::write(&p, b"x").unwrap();
+            std::fs::OpenOptions::new().write(true).open(&p).unwrap()
+                .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(100 + i as u64)).unwrap();
+            slots.push(p);
+        }
+        let other = dir.join("other-s0000000000000001.stratapc");
+        std::fs::write(&other, b"x").unwrap();
+        let keep = dir.join("model-abc-sffffffffffffffff.stratapc.tmp");
+        std::fs::write(&keep, b"x").unwrap();
+        prune_session_cache_slots(&base, 3);
+        let left: Vec<_> = slots.iter().filter(|p| p.exists()).collect();
+        assert_eq!(left.len(), 3);
+        assert!(left.iter().all(|p| slots.iter().position(|x| x == *p).unwrap() >= MAX_SESSION_CACHE_SLOTS - 1));
+        assert!(other.exists());
+        assert!(keep.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn session_slots_are_separate_per_session_and_key() {
+        let base = Path::new("/cache/trunk40-abc.stratapc");
+        let a = prompt_cache_session_path(base, 0, "ses_a");
+        let b = prompt_cache_session_path(base, 0, "ses_b");
+        assert_ne!(a, b);
+        assert_eq!(a, prompt_cache_session_path(base, 0, "ses_a"));
+        assert_ne!(a, prompt_cache_session_path(base, 7, "ses_a"));
+        assert_eq!(a.parent(), base.parent());
+        assert!(a.file_name().unwrap().to_str().unwrap().starts_with("trunk40-abc-s"));
+        assert!(a.file_name().unwrap().to_str().unwrap().ends_with(".stratapc"));
     }
 
     #[test]

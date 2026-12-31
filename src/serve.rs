@@ -11,6 +11,9 @@ pub struct Request {
     pub path: String,
     pub host: String,
     pub auth: String,
+    /// OpenCode chat session id from `x-opencode-session-id` (or the equivalent session header): selects the
+    /// persistent prompt-cache slot so chats keep their own cached KV state.
+    pub session: String,
     pub json: bool,
     /// `application/x-www-form-urlencoded`.
     pub form: bool,
@@ -75,7 +78,7 @@ pub fn read_request_limited(r: &mut impl BufRead, max_body: usize, big: &dyn Fn(
     let mut it = line.split_whitespace();
     let (method, path) = (it.next().context("empty request")?.to_string(), it.next().context("no path")?.to_string());
     let (mut len, mut host, mut auth, mut json, mut form, mut proxied, mut chunked) = (0, String::new(), String::new(), false, false, false, false);
-    let (mut origin, mut cors_headers) = (String::new(), String::new());
+    let (mut origin, mut cors_headers, mut session) = (String::new(), String::new(), String::new());
     loop {
         line.clear();
         if h.read_line(&mut line)? == 0 { bail!("headers cut off or too long"); }
@@ -88,6 +91,10 @@ pub fn read_request_limited(r: &mut impl BufRead, max_body: usize, big: &dyn Fn(
             "transfer-encoding" => chunked = v.to_ascii_lowercase().contains("chunked"),
             "host" => host = v.to_string(),
             "authorization" => auth = v.to_string(),
+            // OpenCode sends all of these on ACP/chat requests. The first non-empty one selects a prompt-cache slot.
+            "x-opencode-session-id" | "x-opencode-session" | "x-session-id" | "x-session-affinity" if session.is_empty() => {
+                session = v.trim().to_string();
+            }
             // The Anthropic API's key header (Claude Code with ANTHROPIC_API_KEY).
             "x-api-key" if auth.is_empty() => auth = format!("Bearer {v}"),
             "content-type" => {
@@ -104,7 +111,7 @@ pub fn read_request_limited(r: &mut impl BufRead, max_body: usize, big: &dyn Fn(
     }
     // A saved chat holds its images, and a file for the sandbox may be 32 MB as base64: those two routes take more,
     // but only from someone the guard lets in.
-    let mut q = Request { method, path, host, auth, json, form, proxied, origin, cors_headers, body: Vec::new(), queued: None };
+    let mut q = Request { method, path, host, auth, session, json, form, proxied, origin, cors_headers, body: Vec::new(), queued: None };
     let max: usize = match q.path.split('?').next().unwrap_or_default() {
         "/api/chat" if q.method == "POST" && big(&q) => max_body.max(256 << 20),
         "/api/sandbox/file" if q.method == "POST" && big(&q) => max_body.max(48 << 20),

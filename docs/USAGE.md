@@ -702,6 +702,13 @@ reports it as `usage.prompt_tokens_details.cached_tokens`.
   for older snapshots, or if you replace weights without changing the model headers or sizes.
   With `--cache-ram 0` it parks up to 2048 MB per model.
 - With customer keys, each key reuses only its own cached conversations. See [HOSTING.md](HOSTING.md).
+- OpenCode clients send a session header (`x-opencode-session-id`, or `x-session-id` / `x-session-affinity`): each
+  session then gets its own prompt-cache slot beside the model file (`<model>-<hash>-s<tag>.stratapc`), with the tag
+  mixing the API-key owner and the session id. A request from another session saves the current slot first and loads
+  that session's longest cached state, so alternating chats do not reprefill from scratch. The first session after
+  upgrading a single-file cache adopts that cache once; requests without a session header keep using the shared file.
+  A model keeps the eight newest session slots (oldest files pruned when a new session appears). This needs the
+  single-slot server (`--parallel 1`, the default); with `--parallel` above 1 all requests share the base cache.
 
 ### Context checkpoints
 

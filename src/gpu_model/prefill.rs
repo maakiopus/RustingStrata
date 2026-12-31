@@ -757,6 +757,12 @@ impl GpuModel<'_> {
             0
         };
         self.reply_kept = false;
+        if self.prompt_cache_adopting {
+            // The legacy single-file slot served its first session (or missed); do not copy its parked leftovers
+            // into this session's own file.
+            self.prompt_cache_adopting = false;
+            self.parked.clear();
+        }
         // The checkpoints (the stash among them) stay valid while their K/V entries do: this prompt rewrites them
         // only past `reused`. A parked state brings its own K/V, which may have been computed in other chunks
         // (`unpark` dropped them).
@@ -2758,6 +2764,58 @@ mod tests {
             assert_eq!(reused_b, 3, "Model B must reuse its own cached prefix after Model A reloaded");
         }
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prompt_cache_switches_between_session_slots_and_adopts_legacy() {
+        let path = write_tiny_mtp_gguf("pc_sessions", 0);
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let dir = std::env::temp_dir().join(format!("strata_pc_sessions_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let base = dir.join("base.stratapc");
+        let file_a = dir.join("a.stratapc");
+        let file_b = dir.join("b.stratapc");
+        {
+            let mut old = GpuModel::load(&m, StubBackend::new(), 64, 4, 0, 0).unwrap();
+            old.short = 1;
+            old.cache_ram = 8 << 20;
+            old.load_prompt_cache(&base).unwrap();
+            // Legacy single-file state (session A before the upgrade).
+            let (_, reused) = old.prefill_cached(&[1, 2, 3, 4], 0, 3).unwrap();
+            assert_eq!(reused, 0);
+            assert!(base.exists());
+        }
+        let mut gm = GpuModel::load(&m, StubBackend::new(), 64, 4, 0, 0).unwrap();
+        gm.short = 1;
+        gm.cache_ram = 8 << 20;
+        gm.load_prompt_cache(&base).unwrap();
+        // First session adopts the legacy slot and reuses its saved prefix.
+        gm.switch_prompt_cache_slot(&file_a, &base).unwrap();
+        let (_, reused) = gm.prefill_cached(&[1, 2, 3, 4, 5], 0, 4).unwrap();
+        assert_eq!(reused, 3, "first session must reuse the legacy state");
+        assert!(file_a.exists());
+        // Session B has its own cold start and file.
+        gm.switch_prompt_cache_slot(&file_b, &base).unwrap();
+        let (_, reused) = gm.prefill_cached(&[10, 11, 12, 13], 0, 3).unwrap();
+        assert_eq!(reused, 0);
+        assert!(file_b.exists());
+        assert!(!std::fs::read(&file_a).unwrap().is_empty());
+        // Switching back to A restores A's state from disk without reprefilling.
+        gm.switch_prompt_cache_slot(&file_a, &base).unwrap();
+        let (_, reused) = gm.prefill_cached(&[1, 2, 3, 4, 5, 6], 0, 5).unwrap();
+        assert_eq!(reused, 4, "session A must resume from its own slot");
+        // A fresh session after a legacy adopt never re-adopts the base state; its file starts with its own state.
+        let file_c = dir.join("c.stratapc");
+        gm.switch_prompt_cache_slot(&file_c, &base).unwrap();
+        let (_, reused) = gm.prefill_cached(&[20, 21, 22, 23, 24], 0, 3).unwrap();
+        assert_eq!(reused, 0, "a new session starts cold");
+        gm.sync_saved_to_prompt_cache().unwrap();
+        let raw = std::fs::read(&file_c).unwrap();
+        let n_entries = u32::from_le_bytes(raw[20..24].try_into().unwrap());
+        assert_eq!(n_entries, 1, "only the new session's state is stored");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

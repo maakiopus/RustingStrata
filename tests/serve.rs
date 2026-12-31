@@ -559,6 +559,10 @@ fn parses_request() {
     let raw = format!("POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\ncontent-length: {}\r\n\r\n{body}", body.len());
     let r = read_request(&mut raw.as_bytes()).unwrap();
     assert_eq!((r.method.as_str(), r.path.as_str(), r.host.as_str(), r.json), ("POST", "/v1/chat/completions", "x", true));
+    let raw = "POST /v1/chat/completions HTTP/1.1\r\nx-opencode-session-id: ses_abc\r\ncontent-length: 0\r\n\r\n";
+    assert_eq!(read_request(&mut raw.as_bytes()).unwrap().session, "ses_abc");
+    let raw = "POST /v1/chat/completions HTTP/1.1\r\nx-session-affinity: ses_aff\r\ncontent-length: 0\r\n\r\n";
+    assert_eq!(read_request(&mut raw.as_bytes()).unwrap().session, "ses_aff");
     let q = chat_request(&r.body).unwrap();
     // the text parts are kept apart too, for the templates that join them differently
     assert_eq!(q.messages, vec![Msg { texts: Some(vec!["a".into(), "b".into()]), ..Msg::new("user", "a\nb") }]);
